@@ -20,6 +20,7 @@ class RollConfig:
     # Sampling
     LAMBDA: float = 0.05       # temperature, applied to costs-to-go normalised to [0, 1] as in the lab
     U_STD: tuple = (1.5, 1.5)  # noise standard deviation per control [rad/s]
+    W_TAU: float = 0.0         # wheel torque, KD_WHEEL * (target - actual wheel speed) [(Nm)^2]
     U_MIN: float = -8.0        # wheel speed limits [rad/s]; 8 rad/s x 0.09 m wheel radius = 0.72 m/s
     U_MAX: float = 8.0
 
@@ -41,6 +42,15 @@ class RollConfig:
     KD_LEG: float = 4.0        # m20_control_parameters.cpp, swing_leg_kd_
     KD_WHEEL: float = 1.0      # standup_state.hpp, set_wheel_kd_
 
+    # Stand pose, recorded in the flat sim with scripts/record_stand.py.
+    # Leg targets in MJCF joint coordinates: (hipx, hipy, knee) for fl, fr, hl, hr.
+    STAND_Q: tuple = (0.0000, -0.2838, 0.5676, 0.0000, -0.2838, 0.5676,
+                      0.0000, 0.2838, -0.5676, 0.0000, 0.2838, -0.5676)
+    Z_STAND: float = 0.5632    # base height once standing [m]
+
+    NOISE_ALPHA: float = 0.9   # correlation of the noise between neighbouring steps (0 = white noise)
+
+
     def __post_init__(self):
         sub = self.DT / self.SIM_DT
         if round(sub) < 1 or abs(sub - round(sub)) > 1e-9:
@@ -49,6 +59,8 @@ class RollConfig:
             raise ValueError(f"U_STD has {len(self.U_STD)} entries but NU is {self.NU}")
         if not self.U_MIN < self.U_MAX:
             raise ValueError(f"U_MIN ({self.U_MIN}) must be below U_MAX ({self.U_MAX})")
+        if len(self.STAND_Q) != 12:
+            raise ValueError(f"STAND_Q needs 12 leg targets, has {len(self.STAND_Q)}")
 
     @property
     def SUB(self) -> int:

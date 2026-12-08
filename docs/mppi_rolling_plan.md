@@ -60,7 +60,7 @@ Each step ends with a **Done when** check. Steps 0–5 need no ROS and no sdk_de
   - Cost weights: `W_V, W_HEADING, W_LAT, W_Z, W_TILT, R, Rd, Qf`.
 - **Done when:** `colcon build --packages-select m20_mppi` succeeds and the config imports.
 
-### Step 1: Load `M20_MPPI.xml`, plus the stand constants
+### Step 1: Load `M20_MPPI.xml`, plus the stand constants ✅ done 2026-12-07
 `M20_MPPI.xml` was created 2026-12-07 and checked:
 - It loads with `nu = 16`, `timestep = 0.005` and `implicitfast`.
 - Its actuator names and order match `M20.xml`.
@@ -69,26 +69,26 @@ Each step ends with a **Done when** check. Steps 0–5 need no ROS and no sdk_de
 - The torque limits still cap at 76.4 Nm (legs) and 21.6 Nm (wheels).
 
 What you write:
-- **In `model.py`, `load_mppi_model(cfg)`:**
+- **In `model.py`, `load_mppi_model(xml_path, cfg)`:**
   - Load `M20_MPPI.xml`. Find it relative to the package or pass its path; it's in `src/M20_sdk_deploy/M20_description/m20_mjcf/mjcf/`.
-  - Check that the file matches `RollConfig`:
-    - `model.opt.timestep == cfg.SIM_DT`.
-    - The gains match `KP_LEG`, `KD_LEG` and `KD_WHEEL`. For a position actuator, `actuator_gainprm[i,0]` is kp and `actuator_biasprm[i,2]` is −kv. For a velocity actuator, `actuator_gainprm[i,0]` is kv.
+  - Set `model.opt.timestep = cfg.SIM_DT`. The XML's 0.005 is only the default, so the benchmark and the Step 3 check can try other step sizes.
+  - Check that the gains match `KP_LEG`, `KD_LEG` and `KD_WHEEL`. For a position actuator, `actuator_gainprm[i,0]` is kp and `actuator_biasprm[i,2]` is −kv. For a velocity actuator, `actuator_gainprm[i,0]` is kv.
   - Raise an error on a mismatch, so the model, the config and sdk_deploy can't silently drift apart.
-  - For the 10 ms test in Step 3, either set `model.opt.timestep` after loading or relax the timestep check.
-- **Record two constants from the flat sim after the stand settles:**
+- **Record two constants from the flat sim after the stand settles** with `scripts/record_stand.py`, and add them to `RollConfig`:
   - `STAND_Q`: the 12 leg targets. Read `sim.pos_cmd` at the leg indices, the way `tools/validate_roll.py` already does. These are in MJCF coordinates.
   - `Z_STAND`: the base height, `data.qpos[2]`.
+  - Measured 2026-12-07: `STAND_Q` = (0, −0.2838, 0.5676) for each front leg and (0, 0.2838, −0.5676) for each hind leg; `Z_STAND` = 0.5632 m.
+- **Check with `scripts/check_model.py`.**
 - **Done when:**
-  - `load_mppi_model(RollConfig())` loads.
-  - `load_mppi_model(replace(cfg, KP_LEG=150))` raises.
+  - `load_mppi_model(XML, RollConfig())` loads.
+  - `load_mppi_model(XML, replace(cfg, KP_LEG=150))` raises.
   - Holding `STAND_Q` with wheels at 0 keeps it standing still for 5 s.
 
 ### Step 2: `model.py` and `bench_rollout.py`
 `M20Model`:
-- **`__init__(xml, cfg, stand_q, nthread)`:**
+- **`__init__(xml_path, cfg)`:** the stand pose and thread count come from `cfg.STAND_Q` and `cfg.NTHREAD`.
   - Load the model with `load_mppi_model`. `cfg.SUB` gives the number of physics steps per control step (`DT / SIM_DT`).
-  - Make `nthread` `MjData`s plus one scratch `MjData`.
+  - Make `cfg.NTHREAD` `MjData`s plus one scratch `MjData`.
   - Use state spec `mjSTATE_FULLPHYSICS`, laid out as `[time, qpos, qvel, …]`.
 - **`state(qpos, qvel) -> x0`:** write into the scratch data, then `mj_getState`.
 - **`to_ctrl(V)`:** turn `(K,H,2)` into `(K,H·sub,16)`:
