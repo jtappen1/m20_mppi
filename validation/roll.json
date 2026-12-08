@@ -1,0 +1,19 @@
+{
+  "frames": 327,
+  "fps": 25,
+  "states": [
+    [
+      0.937,
+      "idle"
+    ],
+    [
+      2.504,
+      "stand"
+    ]
+  ],
+  "forward_travel_m": 0.43024625069834616,
+  "cruise_speed_m_s": 0.13435517727039323,
+  "final_max_speed_m_s": 0.00010010851629191051,
+  "max_abs_pitch_while_rolling_deg": 0.04318354511040401,
+  "max_leg_target_change_rad": 0.0
+}

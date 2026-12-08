@@ -1,0 +1,62 @@
+Motion State Feedback
+State Machine Start Running
+M20 is using Ecan Hardware Interface
+ResetJointError publish!! 
+
+ResetJointError publish!! 
+
+ResetJointError publish!! 
+
+ResetJointError publish!! 
+
+UDP Server started, listening on port: 30000
+joint 1 offset is changed to 229
+joint 9 offset is changed to -229
+joint 6 offset is changed to -200
+joint 14 offset is changed to 200
+
+╔════════════════════════════════════════════════╗
+║                GAMEPAD TELEOP                  ║
+╚════════════════════════════════════════════════╝
+  Movement:  Left joystick
+  Rotation:  Right joystick
+  Mode:      R2 (damping)  L1 (stand)  L2 (control)
+
+timer start ...
+Joint Data: 
+FL pos: -0.438  -1.16   2.76 -0.011 
+FR pos:  0.438  -1.16   2.76 -0.0111 
+HL pos: -0.438   1.16  -2.76 0.0112 
+HR pos:  0.438   1.16  -2.76 0.0111 
+vel: -1.03e-06 -2.94e-06 3.86e-07 4.83e-06 -1.08e-06 4.84e-07 -1.56e-06 2.9e-06 6.87e-07 6.54e-06 -1.78e-05 2.15e-06 1.56e-06 5.05e-07 -6.86e-07 2.02e-06 
+tau:      0      0      0      0      0      0      0      0      0      0      0      0      0      0      0      0 
+Imu Data: 
+rpy: -8.78e-06  1.37e-05  8.01e-06
+acc: -0.000748  0.000615      9.81
+omg: 2.89e-07  1.9e-07 5.61e-08
+User Command Input: 
+axis value:  0 0 0
+target mode: 0
+[MODE] Standing Up
+idle_state ------------> standup_state
+[CommandGuard] clamped 148 value(s) in the last second; largest overshoot 0.003 on fl_knee pos
+[MODE] Lie Down
+standup_state ------------> liedown_state
+joint_pos: -0.0398  -0.707    1.42    1.07  0.0392  -0.707    1.42    1.08 -0.0391   0.707   -1.42   -1.08  0.0386   0.707   -1.42   -1.09
+joint_vel: -0.0224  -0.834    1.62  -0.568   0.025  -0.834    1.62  -0.567  -0.022   0.834   -1.62   0.568  0.0246   0.835   -1.62   0.568
+Motor Temperture: 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40
+Max&Min:          0 : 40  |  0 : 40
+[CommandGuard] clamped 336 value(s) in the last second; largest overshoot 0.264 on fl_knee pos
+joint_pos:  -0.438   -1.16    2.76  0.0622   0.438   -1.16    2.76   0.075  -0.438    1.16   -2.76 -0.0989   0.438    1.16   -2.76 -0.0993
+joint_vel:  3.13e-08   3.7e-07 -5.43e-08 -3.18e-07  8.09e-08  2.45e-07  1.04e-06 -1.38e-06  3.46e-10 -7.24e-07   2.4e-06  -6.7e-07 -1.81e-07 -4.66e-08  1.58e-07  1.38e-09
+Motor Temperture: 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40
+Max&Min:          0 : 40  |  0 : 40
+[MODE] Standing Up
+liedown_state ------------> standup_state
+[CommandGuard] clamped 148 value(s) in the last second; largest overshoot 0.003 on fl_knee pos
+joint_pos: -0.0256  -0.273   0.596    1.39  0.0251  -0.273   0.596     1.4 -0.0252   0.273  -0.596   -1.43  0.0248   0.273  -0.596   -1.43
+joint_vel: -0.00322 -0.00376 -0.00226   0.0302  0.00322 -0.00372 -0.00223     0.03 -0.00315  0.00374  0.00225  -0.0303  0.00315  0.00371  0.00223  -0.0299
+Motor Temperture: 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40
+Max&Min:          0 : 40  |  0 : 40
+[INFO] [1796678832.467941974] [rclcpp]: signal_handler(signum=15)
+Heartbeat timeout!

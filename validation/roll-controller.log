@@ -1,0 +1,66 @@
+Motion State Feedback
+State Machine Start Running
+M20 is using Ecan Hardware Interface
+ResetJointError publish!! 
+
+ResetJointError publish!! 
+
+ResetJointError publish!! 
+
+ResetJointError publish!! 
+
+UDP Server started, listening on port: 30000
+joint 1 offset is changed to 229
+joint 9 offset is changed to -229
+joint 6 offset is changed to -200
+joint 14 offset is changed to 200
+
+╔════════════════════════════════════════════════╗
+║                GAMEPAD TELEOP                  ║
+╚════════════════════════════════════════════════╝
+  Movement:  Left joystick
+  Rotation:  Right joystick
+  Mode:      R2 (damping)  L1 (stand)  L2 (control)
+
+timer start ...
+Joint Data: 
+FL pos: -0.438  -1.16   2.76 -0.011 
+FR pos:  0.438  -1.16   2.76 -0.0111 
+HL pos: -0.438   1.16  -2.76 0.0112 
+HR pos:  0.438   1.16  -2.76 0.0111 
+vel: -1.03e-06 -2.94e-06 3.86e-07 4.83e-06 -1.08e-06 4.84e-07 -1.56e-06 2.9e-06 6.87e-07 6.54e-06 -1.78e-05 2.15e-06 1.56e-06 5.05e-07 -6.86e-07 2.02e-06 
+tau:      0      0      0      0      0      0      0      0      0      0      0      0      0      0      0      0 
+Imu Data: 
+rpy: -8.78e-06  1.37e-05  8.01e-06
+acc: -0.000748  0.000615      9.81
+omg: 2.89e-07  1.9e-07 5.61e-08
+User Command Input: 
+axis value:  0 0 0
+target mode: 0
+Joint Data: 
+FL pos: -0.438  -1.16   2.76 -0.011 
+FR pos:  0.438  -1.16   2.76 -0.0111 
+HL pos: -0.438   1.16  -2.76 0.0112 
+HR pos:  0.438   1.16  -2.76 0.0111 
+vel: 1.23e-07 4.99e-07 -2.87e-08 -6.71e-07 2.34e-07 5.91e-08 2.35e-07 -9.22e-07 -5.35e-08 -1.21e-06 3.15e-06 -3.76e-07 -3.9e-07 -1.27e-07 5.61e-08 -4.41e-07 
+tau:      0      0      0      0      0      0      0      0      0      0      0      0      0      0      0      0 
+Imu Data: 
+rpy: -8.79e-06  1.37e-05  8.01e-06
+acc: -0.000138 -8.25e-05      9.81
+omg: 5.42e-07 6.15e-07 1.68e-07
+User Command Input: 
+axis value:  0 0 0
+target mode: 0
+[MODE] Standing Up
+idle_state ------------> standup_state
+[CommandGuard] clamped 148 value(s) in the last second; largest overshoot 0.003 on fl_knee pos
+joint_pos: -0.0265  -0.274   0.596    1.32  0.0261  -0.274   0.596    1.32 -0.0261   0.274  -0.595   -1.33  0.0257   0.274  -0.595   -1.33
+joint_vel:  -0.00302  -0.00155 -0.000934    0.0124   0.00302  -0.00153 -0.000921    0.0123  -0.00296   0.00154   0.00093   -0.0125   0.00296   0.00152  0.000917   -0.0123
+Motor Temperture: 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40
+Max&Min:          0 : 40  |  0 : 40
+joint_pos: -0.0357  -0.276   0.595   -3.47  0.0352  -0.276   0.594   -3.47 -0.0346   0.273  -0.596   -6.13  0.0342   0.273  -0.595   -6.13
+joint_vel:  -0.00118    0.0195   0.00793   -0.0442   0.00123    0.0195   0.00786   -0.0441 -0.000834    0.0194   0.00785   -0.0429   0.00077    0.0193   0.00777   -0.0428
+Motor Temperture: 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40
+Max&Min:          0 : 40  |  0 : 40
+[INFO] [1796680680.577117631] [rclcpp]: signal_handler(signum=15)
+Heartbeat timeout!
