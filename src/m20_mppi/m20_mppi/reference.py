@@ -3,7 +3,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from m20_mppi.config import RollConfig
+from m20_mppi.config import MPPIConfig
 
 
 class Command(NamedTuple):
@@ -44,7 +44,7 @@ class Reference:
         to the robot but keep its yaw, so the heading goal survives.
     """
 
-    def __init__(self, cfg: RollConfig, max_error: float = 0.3):
+    def __init__(self, cfg: MPPIConfig, max_error: float = 0.3):
         self.cfg = cfg
         self.max_error = max_error
         self.anchor = None      # (x, y, yaw)

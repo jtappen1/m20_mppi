@@ -1,16 +1,20 @@
-"""Settings for the M20 rolling MPPI.
+"""Settings for the M20 MPPI controllers.
 
-Phase 1 holds the legs at the stand pose and samples only the wheels. This
-mirrors MPPIConfig in the ESE 6150 Lab 8 node. The class is frozen, so make a
+MPPIConfig holds what every task shares: sizes, the model (gains, nominal pose,
+solver, Warp buffers) and the tracking costs. Each task subclasses it:
+  RollConfig  Phase 1: legs held at the nominal pose, wheels sampled as [left, right].
+  WalkConfig  16 controls in the RL policy's action units, sampled as spline knots.
+This mirrors MPPIConfig in the ESE 6150 Lab 8 node. The classes are frozen, so make a
 variant with dataclasses.replace(RollConfig(), K=64) rather than editing a field.
 """
 from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
-class RollConfig:
+class MPPIConfig:
+    """Settings shared by every M20 MPPI task. Use RollConfig or WalkConfig, not this directly."""
     # Sizes
-    NU: int = 2                # controls: [left, right] forward wheel speed in rad/s; front and rear on a side share it
+    NU: int = 0                # controls per step; each task sets it
     K: int = 512               # sampled control sequences (the lab's T); 512 fits the GPU's 15 ms budget, use ~64-128 on the CPU
     H: int = 20                # control steps in the horizon
     DT: float = 0.02           # control step [s]; the horizon is H * DT = 0.4 s
@@ -18,37 +22,40 @@ class RollConfig:
     NTHREAD: int = 16          # threads for mujoco.rollout
 
     # Sampling
-    LAMBDA: float = 0.05       # temperature, applied to costs-to-go normalised to [0, 1] as in the lab
-    U_STD: tuple = (1.5, 1.5)  # noise standard deviation per control [rad/s]
-    W_TAU: float = 0.0         # wheel torque, KD_WHEEL * (target - actual wheel speed) [(Nm)^2]
+    LAMBDA: float = 0.05       # temperature, applied to costs normalised to [0, 1] as in the lab
+    U_STD: tuple = ()          # noise standard deviation per control; each task sets it
     U_MIN: float = -8.0        # wheel speed limits [rad/s]; 8 rad/s x 0.09 m wheel radius = 0.72 m/s
     U_MAX: float = 8.0
 
-    # Cost weights, per control step. The costs-to-go are normalised before
+    # Cost weights, per control step. The costs are normalised before
     # weighting, so only the ratios between weights matter. These are starting
-    # values to tune in Step 5.
+    # values to tune.
     W_V: float = 10.0          # forward speed error [(m/s)^2]
     W_HEADING: float = 20.0    # heading error [rad^2]
     W_LAT: float = 50.0        # sideways distance from the reference path [m^2]
     W_Z: float = 50.0          # base height error from Z_STAND [m^2]
     W_TILT: float = 20.0       # qx^2 + qy^2 of the base quaternion, about (tilt / 2)^2
+    W_TAU: float = 0.0         # wheel torque, KD_WHEEL * (target - actual wheel speed) [(Nm)^2]
     R: float = 1e-3            # wheel speed effort [(rad/s)^2]
     Rd: float = 5e-2           # change in wheel speed between control steps [(rad/s)^2]
     Qf: float = 5.0            # multiplier on the state terms of the last step
 
-    # PD gains. These must match what sdk_deploy sends in the stand state and
-    # the kp / kv values on the actuators in M20_MPPI.xml.
-    KP_LEG: float = 200.0      # m20_control_parameters.cpp, swing_leg_kp_
-    KD_LEG: float = 4.0        # m20_control_parameters.cpp, swing_leg_kd_
-    KD_WHEEL: float = 1.0      # standup_state.hpp, set_wheel_kd_
+    # Actuators: the RL policy's, exactly as it was trained (the actuator config in
+    # rl_training's deeprobotics_m20_turn0 env.yaml; m20_policy_runner.hpp:124-125).
+    # sdk_deploy's MPPI mode must send the same gains, and M20_MPPI.xml must match.
+    KP_LEG: float = 80.0       # leg stiffness [Nm/rad]
+    KD_LEG: float = 2.0        # leg damping [Nm s/rad]
+    KD_WHEEL: float = 0.6      # wheel damping [Nm s/rad]; wheel kp is 0
+    WHEEL_ARMATURE: float = 0.00243216   # wheel rotor inertia [kg m^2]
 
-    # Stand pose, recorded in the flat sim with scripts/record_stand.py.
-    # Leg targets in MJCF joint coordinates: (hipx, hipy, knee) for fl, fr, hl, hr.
-    STAND_Q: tuple = (0.0000, -0.2838, 0.5676, 0.0000, -0.2838, 0.5676,
-                      0.0000, 0.2838, -0.5676, 0.0000, 0.2838, -0.5676)
-    Z_STAND: float = 0.5632    # base height once standing [m]
-
-    NOISE_ALPHA: float = 0.9   # correlation of the noise between neighbouring steps (0 = white noise)
+    # Nominal leg pose: the RL policy's default joint positions (training init_state,
+    # m20_policy_runner.hpp dof_default), i.e. its targets at zero action.
+    # MJCF joint coordinates: (hipx, hipy, knee) for fl, fr, hl, hr.
+    STAND_Q: tuple = (0.0, -0.3, 0.6, 0.0, -0.3, 0.6,
+                      0.0, 0.3, -0.6, 0.0, 0.3, -0.6)
+    # Base height holding STAND_Q at the gains above, once the legs have sagged (~2 s,
+    # 1 ms plant). Left alone, the legs then splay slowly as the wheels creep sideways.
+    Z_STAND: float = 0.555     # [m]
 
     SOLVER_ITERS: int = 100       # max solver iterations per physics steps
     SOLVER_LS_ITERS: int = 50     # max line-search steps per iteration
@@ -56,8 +63,6 @@ class RollConfig:
     # MuJoCo Warp buffers, sized once at startup
     NCON_PER_SAMPLE: int = 32     # contact slots per sample; the buffer is shared, NCON_PER_SAMPLE * K in total
     NJMAX: int = 320              # constraint rows per sample (4 per contact + 1 per joint at its limit)
-
-
 
     def __post_init__(self):
         sub = self.DT / self.SIM_DT
@@ -79,3 +84,56 @@ class RollConfig:
     def HORIZON(self) -> float:
         """Horizon length [s]."""
         return self.H * self.DT
+
+
+@dataclass(frozen=True)
+class RollConfig(MPPIConfig):
+    """Phase 1: legs held at STAND_Q, only the wheels are sampled."""
+    NU: int = 2                # controls: [left, right] forward wheel speed in rad/s; front and rear on a side share it
+    U_STD: tuple = (1.5, 1.5)  # noise standard deviation per control [rad/s]
+    NOISE_ALPHA: float = 0.9   # correlation of the noise between neighbouring steps (0 = white noise)
+
+
+@dataclass(frozen=True)
+class WalkConfig(MPPIConfig):
+    """16 controls in the RL policy's action units, sampled as spline knots.
+
+    Controls a are in actuator order: (hipx, hipy, knee, wheel) for fl, fr, hl, hr.
+    They become targets exactly as m20_policy_runner.hpp converts the policy's actions:
+        leg target   = STAND_Q + ACTION_SCALE * a   [rad]
+        wheel target = ACTION_SCALE * a             [rad/s], MJCF signs (forward is negative)
+    """
+    NU: int = 16
+    ACTION_SCALE: tuple = (0.125, 0.25, 0.25, 5.0) * 4   # hipx, hipy, knee [rad], wheel [rad/s] per unit action
+    U_STD: tuple = (0.4, 0.4, 0.4, 0.3) * 4              # noise std [action]: 0.05 / 0.1 / 0.1 rad, 1.5 rad/s
+
+    # Knots
+    N_KNOT: int = 5            # knots at 0, DT_KNOT, ... (N_KNOT - 1) * DT_KNOT
+    DT_KNOT: float = 0.1       # [s]
+
+    # Weighting and annealing
+    WEIGHTING: str = "sample"  # "sample": one weight per sample; "knot": per knot, from the cost-to-go at its time
+    N_ANNEAL: int = 1          # MPPI passes per tick (each pass is a full rollout, ~13 ms at K=512)
+    N_ANNEAL_FIRST: int = 8    # passes on the first tick
+    ANNEAL_DECAY: float = 0.5  # noise scale x this per pass
+
+    TIE_WHEELS: bool = False   # hl copies fl and hr copies fr (the rolling regression)
+    LEG_MARGIN: float = 0.1    # leg targets stay this far inside the joint ranges [rad]
+
+    # Costs for the legs, added to the shared tracking and wheel terms.
+    # R / Rd / W_TAU apply to wheel speed in rad/s (ACTION_SCALE * a), as in rolling.
+    W_POSTURE: float = 2.0     # sum over legs of (q - STAND_Q)^2, actual joint angles [rad^2]
+    W_LIMIT: float = 100.0     # hinge^2 within LEG_MARGIN of a joint limit [rad^2]
+    W_CLEAR: float = 1000.0    # hinge^2 on wheel-centre distance below CLEAR_MIN [m^2]
+    CLEAR_MIN: float = 0.25    # [m]; at stand, front-hind is ~0.7 m and left-right ~0.47 m
+    R_LEG: float = 6e-4        # leg action effort [action^2]
+    RD_LEG: float = 0.06       # change in leg action between control steps [action^2]
+
+    def __post_init__(self):
+        super().__post_init__()
+        if len(self.ACTION_SCALE) != self.NU:
+            raise ValueError(f"ACTION_SCALE has {len(self.ACTION_SCALE)} entries but NU is {self.NU}")
+        if (self.N_KNOT - 1) * self.DT_KNOT < (self.H - 1) * self.DT - 1e-9:
+            raise ValueError(f"{self.N_KNOT} knots {self.DT_KNOT} s apart don't cover the {self.HORIZON} s horizon")
+        if self.WEIGHTING not in ("sample", "knot"):
+            raise ValueError(f"WEIGHTING must be 'sample' or 'knot', not {self.WEIGHTING!r}")

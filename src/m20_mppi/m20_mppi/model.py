@@ -3,7 +3,7 @@ import mujoco
 from mujoco import rollout
 import numpy as np
 
-from m20_mppi.config import RollConfig
+from m20_mppi.config import MPPIConfig
 
 # Actuator and joint order in M20.xml / M20_MPPI.xml: fl, fr, hl, hr, each (hipx, hipy, knee, wheel)
 LEG = np.array([i for i in range(16) if i % 4 != 3])  # 12 leg actuators
@@ -15,7 +15,7 @@ STATE_SPEC = mujoco.mjtState.mjSTATE_FULLPHYSICS
 
 
 
-def load_mppi_model(xml_path, cfg: RollConfig) -> mujoco.MjModel:
+def load_mppi_model(xml_path, cfg: MPPIConfig) -> mujoco.MjModel:
     """Load M20_MPPI.xml, set its timestep from cfg, and check its PD gains match cfg.
 
     The timestep comes from cfg.SIM_DT (the XML's 0.02 is just the default), so
@@ -38,13 +38,16 @@ def load_mppi_model(xml_path, cfg: RollConfig) -> mujoco.MjModel:
             problems.append(f"leg kv {np.unique(kd)} != KD_LEG {cfg.KD_LEG}")
         if not np.allclose(kw, cfg.KD_WHEEL):
             problems.append(f"wheel kv {np.unique(kw)} != KD_WHEEL {cfg.KD_WHEEL}")
+        arm = model.dof_armature[6 + WHEEL]    # dofs: 6 for the free joint, then the 16 joints in actuator order
+        if not np.allclose(arm, cfg.WHEEL_ARMATURE):
+            problems.append(f"wheel armature {np.unique(arm)} != WHEEL_ARMATURE {cfg.WHEEL_ARMATURE}")
     if problems:
-        raise ValueError(f"{xml_path} does not match RollConfig: " + "; ".join(problems))
+        raise ValueError(f"{xml_path} does not match the config: " + "; ".join(problems))
     return model
 
 
 class M20Model:
-    def __init__(self, xml_path, cfg: RollConfig):
+    def __init__(self, xml_path, cfg: MPPIConfig):
         self.cfg = cfg
         self.model = load_mppi_model(xml_path, cfg)
 

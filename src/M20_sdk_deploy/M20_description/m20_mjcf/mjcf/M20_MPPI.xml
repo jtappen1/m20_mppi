@@ -1,13 +1,14 @@
 <mujoco model="M20_MPPI">
     <!--
-    The model MPPI simulates in its rollouts. It is a copy of M20.xml with four
+    The model MPPI simulates in its rollouts. It is a copy of M20.xml with five
     changes, all marked "MPPI:" below:
       1. PD actuators instead of torque motors, so a control value is a joint
          target and MuJoCo computes the torque itself:
-           legs:   tau = 200 * (target_angle - q) - 4 * qdot
-           wheels: tau = 1 * (target_velocity - qdot)
-         The robot's stand state sends these gains (m20_control_parameters.cpp,
-         standup_state.hpp), and RollConfig KP_LEG / KD_LEG / KD_WHEEL must match.
+           legs:   tau = 80 * (target_angle - q) - 2 * qdot
+           wheels: tau = 0.6 * (target_velocity - qdot)
+         These are the RL policy's gains (the actuator config of its training
+         run, and m20_policy_runner.hpp), which sdk_deploy's MPPI mode must send.
+         The config's KP_LEG / KD_LEG / KD_WHEEL must match.
       2. A 20 ms timestep, set to match RollConfig.SIM_DT.
       3. The implicitfast integrator, which keeps the PD damping stable at 20 ms.
       4. No collision boxes, because MJX cannot
@@ -18,6 +19,8 @@
            8 thigh/shin plates -> capsules along the plate, radius = half the
                                plate width, same tip-to-tip length
          Collision geoms have density 0, so masses are unaffected.
+      5. Wheel armature 0.00243216 kg m^2 (the motor's rotor inertia), from the
+         same RL training actuator config. The config's WHEEL_ARMATURE must match.
     Self-collision, contacts and friction are unchanged, as are the joints'
     actuatorfrcrange torque limits (76.4 and 21.6 Nm). Everything else is
     identical to M20.xml. If M20.xml changes, make the same change here.
@@ -127,7 +130,7 @@
                             <inertial pos="-3.11398e-07 0.000279002 5.70329e-07" quat="0.707107 0 0 0.707107"
                                       mass="0.638"
                                       diaginertia="0.002853 0.001535 0.001535"/>
-                            <joint name="fl_wheel_joint" pos="0 0 0" axis="0 -1 0" actuatorfrcrange="-21.6 21.6"/>
+                            <joint name="fl_wheel_joint" pos="0 0 0" axis="0 -1 0" actuatorfrcrange="-21.6 21.6" armature="0.00243216"/>  <!-- MPPI: rotor inertia -->
                             <geom type="mesh" mesh="fl_wheel" class="visual"/>
                             <geom size="0.09 0.027" quat="0.707107 0.707107 0 0" type="cylinder" class="collision"/>
                         </body>
@@ -166,7 +169,7 @@
                             <inertial pos="-6.47327e-07 -0.000279012 -4.6242e-08" quat="0.707107 0 0 0.707107"
                                       mass="0.638"
                                       diaginertia="0.002853 0.001535 0.001535"/>
-                            <joint name="fr_wheel_joint" pos="0 0 0" axis="0 -1 0" actuatorfrcrange="-21.6 21.6"/>
+                            <joint name="fr_wheel_joint" pos="0 0 0" axis="0 -1 0" actuatorfrcrange="-21.6 21.6" armature="0.00243216"/>  <!-- MPPI: rotor inertia -->
                             <geom type="mesh" mesh="fr_wheel" class="visual"/>
                             <geom size="0.09 0.027" quat="0.707107 0.707107 0 0" type="cylinder" class="collision"/>
                         </body>
@@ -205,7 +208,7 @@
                             <inertial pos="-6.07889e-07 0.000279009 2.1049e-07" quat="0.707107 0 0 0.707107"
                                       mass="0.638"
                                       diaginertia="0.002853 0.001535 0.001535"/>
-                            <joint name="hl_wheel_joint" pos="0 0 0" axis="0 -1 0" actuatorfrcrange="-21.6 21.6"/>
+                            <joint name="hl_wheel_joint" pos="0 0 0" axis="0 -1 0" actuatorfrcrange="-21.6 21.6" armature="0.00243216"/>  <!-- MPPI: rotor inertia -->
                             <geom type="mesh" mesh="hl_wheel" class="visual"/>
                             <geom size="0.09 0.027" quat="0.707107 0.707107 0 0" type="cylinder" class="collision"/>
                         </body>
@@ -246,7 +249,7 @@
                             <inertial pos="6.09746e-07 -0.000279009 2.01314e-07" quat="0.707107 0 0 0.707107"
                                       mass="0.638"
                                       diaginertia="0.002853 0.001535 0.001535"/>
-                            <joint name="hr_wheel_joint" pos="0 0 0" axis="0 -1 0" actuatorfrcrange="-21.6 21.6"/>
+                            <joint name="hr_wheel_joint" pos="0 0 0" axis="0 -1 0" actuatorfrcrange="-21.6 21.6" armature="0.00243216"/>  <!-- MPPI: rotor inertia -->
                             <geom type="mesh" mesh="hr_wheel" class="visual"/>
                             <geom size="0.09 0.027" quat="0.707107 0.707107 0 0" type="cylinder" class="collision"/>
                         </body>
@@ -260,22 +263,22 @@
          Legs: ctrl = target angle [rad], wheels: ctrl = target velocity [rad/s].
          Torque is capped by each joint's actuatorfrcrange, as with the motors. -->
     <actuator>
-        <position name="fl_hipx_joint" joint="fl_hipx_joint" kp="200" kv="4"/>
-        <position name="fl_hipy_joint" joint="fl_hipy_joint" kp="200" kv="4"/>
-        <position name="fl_knee_joint" joint="fl_knee_joint" kp="200" kv="4"/>
-        <velocity name="fl_wheel_joint" joint="fl_wheel_joint" kv="1"/>
-        <position name="fr_hipx_joint" joint="fr_hipx_joint" kp="200" kv="4"/>
-        <position name="fr_hipy_joint" joint="fr_hipy_joint" kp="200" kv="4"/>
-        <position name="fr_knee_joint" joint="fr_knee_joint" kp="200" kv="4"/>
-        <velocity name="fr_wheel_joint" joint="fr_wheel_joint" kv="1"/>
-        <position name="hl_hipx_joint" joint="hl_hipx_joint" kp="200" kv="4"/>
-        <position name="hl_hipy_joint" joint="hl_hipy_joint" kp="200" kv="4"/>
-        <position name="hl_knee_joint" joint="hl_knee_joint" kp="200" kv="4"/>
-        <velocity name="hl_wheel_joint" joint="hl_wheel_joint" kv="1"/>
-        <position name="hr_hipx_joint" joint="hr_hipx_joint" kp="200" kv="4"/>
-        <position name="hr_hipy_joint" joint="hr_hipy_joint" kp="200" kv="4"/>
-        <position name="hr_knee_joint" joint="hr_knee_joint" kp="200" kv="4"/>
-        <velocity name="hr_wheel_joint" joint="hr_wheel_joint" kv="1"/>
+        <position name="fl_hipx_joint" joint="fl_hipx_joint" kp="80" kv="2"/>
+        <position name="fl_hipy_joint" joint="fl_hipy_joint" kp="80" kv="2"/>
+        <position name="fl_knee_joint" joint="fl_knee_joint" kp="80" kv="2"/>
+        <velocity name="fl_wheel_joint" joint="fl_wheel_joint" kv="0.6"/>
+        <position name="fr_hipx_joint" joint="fr_hipx_joint" kp="80" kv="2"/>
+        <position name="fr_hipy_joint" joint="fr_hipy_joint" kp="80" kv="2"/>
+        <position name="fr_knee_joint" joint="fr_knee_joint" kp="80" kv="2"/>
+        <velocity name="fr_wheel_joint" joint="fr_wheel_joint" kv="0.6"/>
+        <position name="hl_hipx_joint" joint="hl_hipx_joint" kp="80" kv="2"/>
+        <position name="hl_hipy_joint" joint="hl_hipy_joint" kp="80" kv="2"/>
+        <position name="hl_knee_joint" joint="hl_knee_joint" kp="80" kv="2"/>
+        <velocity name="hl_wheel_joint" joint="hl_wheel_joint" kv="0.6"/>
+        <position name="hr_hipx_joint" joint="hr_hipx_joint" kp="80" kv="2"/>
+        <position name="hr_hipy_joint" joint="hr_hipy_joint" kp="80" kv="2"/>
+        <position name="hr_knee_joint" joint="hr_knee_joint" kp="80" kv="2"/>
+        <velocity name="hr_wheel_joint" joint="hr_wheel_joint" kv="0.6"/>
     </actuator>
 
     <contact>

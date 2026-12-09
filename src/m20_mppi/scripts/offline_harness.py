@@ -2,7 +2,9 @@
 """Step 5: MPPI drives the M20 wheels in a plain MuJoCo loop. No ROS, no sdk_deploy.
 
 The "real robot" is M20.xml stepped at 1 ms with the PD computed in Python, the
-same way mujoco_simulation_ros2_flat.py runs it. MPPI plans with M20Model
+same way mujoco_simulation_ros2_flat.py runs it, plus two things from the RL
+policy's training setup: the wheel rotor inertia (armature) and a command delay
+(each new command reaches the motors PLANT_DELAY later). MPPI plans with M20Model
 (M20_MPPI.xml at SIM_DT) every 20 ms and its first wheel speeds are held until
 the next plan. Simulated time does not wait for planning, so this runs as fast
 as the computer allows; plan time is measured and reported separately.
@@ -16,6 +18,7 @@ import argparse
 import ast
 import os
 import time
+from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
@@ -25,7 +28,7 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")   # --backend ja
 import mujoco
 import numpy as np
 
-from m20_mppi.config import RollConfig
+from m20_mppi.config import MPPIConfig, RollConfig
 from m20_mppi.model import LEG, WHEEL, M20Model, qpos_of
 from m20_mppi.mppi import Controller
 from m20_mppi.reference import Command
@@ -35,6 +38,7 @@ MJCF = ROOT / "src/M20_sdk_deploy/M20_description/m20_mjcf/mjcf"
 OUT = ROOT / "log/offline_harness"
 
 PLANT_DT = 0.001        # the flat sim's physics step
+PLANT_DELAY = 0.010     # command delay [s]; RL training draws 5-15 ms, the robot measured 10-12 ms
 CONTROL_PERIOD = 0.02   # replan at 50 Hz
 FPS = 30
 
@@ -64,15 +68,21 @@ def euler(qpos):
 
 
 class Plant:
-    """M20.xml at 1 ms with Python PD: legs hold STAND_Q, wheels track a speed."""
+    """M20.xml at 1 ms with Python PD: legs hold STAND_Q, wheels track a speed.
 
-    def __init__(self, cfg: RollConfig):
+    The M20.xml file is left as it is; the wheel armature is set on the loaded model.
+    """
+
+    def __init__(self, cfg: MPPIConfig, delay: float = PLANT_DELAY):
         self.cfg = cfg
+        self.delay = delay
         self.model = mujoco.MjModel.from_xml_path(str(MJCF / "M20.xml"))
         self.model.opt.timestep = PLANT_DT
+        self.model.dof_armature[6 + WHEEL] = cfg.WHEEL_ARMATURE   # dofs: 6 free-joint, then the 16 joints
         self.data = mujoco.MjData(self.model)
         self.stand_q = np.array(cfg.STAND_Q)
         self.wheel_target = np.zeros(4)          # joint velocities, MJCF signs
+        self.pending = deque()                   # (time it takes effect, wheel target), oldest first
         d = self.data
         d.qpos[2], d.qpos[3] = cfg.Z_STAND, 1.0
         d.qpos[7 + LEG] = cfg.STAND_Q
@@ -82,11 +92,13 @@ class Plant:
         d.time = 0.0
 
     def set_wheels(self, u):
-        """u = [left, right] forward wheel speed [rad/s]."""
-        self.wheel_target = -np.asarray(u)[[0, 1, 0, 1]]
+        """u = [left, right] forward wheel speed [rad/s]. Takes effect self.delay from now."""
+        self.pending.append((self.data.time + self.delay, -np.asarray(u)[[0, 1, 0, 1]]))
 
     def step(self):
         cfg, d = self.cfg, self.data
+        while self.pending and self.pending[0][0] <= d.time + 1e-9:
+            self.wheel_target = self.pending.popleft()[1]
         q, qd = d.qpos[7:], d.qvel[6:]
         tau = np.empty(16)
         tau[LEG] = cfg.KP_LEG * (self.stand_q - q[LEG]) - cfg.KD_LEG * qd[LEG]
@@ -95,7 +107,7 @@ class Plant:
         mujoco.mj_step(self.model, d)
 
 
-def run(cfg: RollConfig, video: bool, backend: str = "cpu"):
+def run(cfg: RollConfig, video: bool, backend: str = "cpu", delay: float = PLANT_DELAY):
     if backend == "jax":
         from m20_mppi_jax.model_mjx import M20Model as M20ModelMJX     # imported here so the CPU path needs no JAX
         from m20_mppi_jax.mppi_jax import Controller as ControllerJAX
@@ -104,7 +116,7 @@ def run(cfg: RollConfig, video: bool, backend: str = "cpu"):
     else:
         model = M20Model(MJCF / "M20_MPPI.xml", cfg)
         ctrl = Controller(model, cfg)
-    plant = Plant(cfg)
+    plant = Plant(cfg, delay)
     d = plant.data
     steps_per_tick = round(CONTROL_PERIOD / PLANT_DT)
     steps_per_frame = round(1.0 / FPS / PLANT_DT)
@@ -167,7 +179,7 @@ def summarize(log, cfg):
     target("plan time: p95", np.percentile(plan_ms[1:], 95), 15.0, "ms")
 
     print(f"\nK={cfg.K}  H={cfg.H}  SIM_DT={cfg.SIM_DT}  threads={cfg.NTHREAD}  LAMBDA={cfg.LAMBDA}"
-          f"  NOISE_ALPHA={cfg.NOISE_ALPHA}  R={cfg.R}")
+          + (f"  NOISE_ALPHA={cfg.NOISE_ALPHA}" if isinstance(cfg, RollConfig) else "") + f"  R={cfg.R}")
     for name, value, limit, unit, ok in results:
         print(f"  {'PASS' if ok else 'FAIL'}  {name:40s} {value:7.3f} {unit:6s} (target <= {limit})")
     return results
@@ -293,6 +305,8 @@ def main():
     p.add_argument("--out", type=Path, default=OUT)
     p.add_argument("--backend", choices=["cpu", "jax"], default="cpu",
                    help="cpu: mujoco.rollout threads (mppi.py); jax: MJX Warp on the GPU (m20_mppi_jax)")
+    p.add_argument("--plant-delay", type=float, default=PLANT_DELAY,
+                   help=f"plant command delay [s], default {PLANT_DELAY}")
     args = p.parse_args()
 
     overrides = {}
@@ -302,7 +316,7 @@ def main():
     cfg = replace(RollConfig(), **overrides)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    log, frames, plant_model = run(cfg, args.video, args.backend)
+    log, frames, plant_model = run(cfg, args.video, args.backend, args.plant_delay)
     summarize(log, cfg)
     np.save(args.out / "log.npy", log)
     plot(log, args.out / "plots.png")
