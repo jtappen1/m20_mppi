@@ -10,6 +10,7 @@ as the computer allows; plan time is measured and reported separately.
     python3 src/m20_mppi/scripts/offline_harness.py              # plots + summary
     python3 src/m20_mppi/scripts/offline_harness.py --video      # also an MP4
     python3 src/m20_mppi/scripts/offline_harness.py --set K=64 --set SIM_DT=0.01   # override RollConfig
+    python3 src/m20_mppi/scripts/offline_harness.py --backend jax                  # MPPI on the GPU (MJX Warp)
 """
 import argparse
 import ast
@@ -19,6 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 
 os.environ.setdefault("MUJOCO_GL", "egl")      # offscreen rendering for --video
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")   # --backend jax: don't grab 75% of the GPU up front
 
 import mujoco
 import numpy as np
@@ -93,9 +95,15 @@ class Plant:
         mujoco.mj_step(self.model, d)
 
 
-def run(cfg: RollConfig, video: bool):
-    model = M20Model(MJCF / "M20_MPPI.xml", cfg)
-    ctrl = Controller(model, cfg)
+def run(cfg: RollConfig, video: bool, backend: str = "cpu"):
+    if backend == "jax":
+        from m20_mppi_jax.model_mjx import M20Model as M20ModelMJX     # imported here so the CPU path needs no JAX
+        from m20_mppi_jax.mppi_jax import Controller as ControllerJAX
+        model = M20ModelMJX(MJCF / "M20_MPPI.xml", cfg)
+        ctrl = ControllerJAX(model, cfg)
+    else:
+        model = M20Model(MJCF / "M20_MPPI.xml", cfg)
+        ctrl = Controller(model, cfg)
     plant = Plant(cfg)
     d = plant.data
     steps_per_tick = round(CONTROL_PERIOD / PLANT_DT)
@@ -117,9 +125,12 @@ def run(cfg: RollConfig, video: bool):
 
         overlay = None
         if video:
-            best = np.argsort(-ctrl.w.sum(axis=1))[:25]
-            X_plan = model.rollout(model.state(d.qpos, d.qvel), ctrl.U[None])[0]
-            overlay = dict(start=d.qpos[:3].copy(), samples=qpos_of(ctrl.X[best])[..., :3],
+            best = np.argsort(-np.asarray(ctrl.w).sum(axis=1))[:25]
+            if backend == "jax":
+                X_plan = ctrl.plan_path(d.qpos, d.qvel)
+            else:
+                X_plan = model.rollout(model.state(d.qpos, d.qvel), ctrl.U[None])[0]
+            overlay = dict(start=d.qpos[:3].copy(), samples=qpos_of(np.asarray(ctrl.X)[best])[..., :3],
                            plan=qpos_of(X_plan)[:, :3], ref=ctrl.ref.copy(),
                            text=(label, cmd, u, plan_ms))
         for _ in range(steps_per_tick):
@@ -219,9 +230,7 @@ def render(frames, model, path):
     opt = mujoco.MjvOption()
     opt.geomgroup[1] = 0                         # hide collision geoms
     data = mujoco.MjData(model)
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"avc1"), FPS, (W, H))
-    if not writer.isOpened():
-        raise RuntimeError("H.264 encoder unavailable")
+    write, close = h264_writer(path, W, H)
     trail = []
     with mujoco.Renderer(model, H, W, max_geom=4000) as r:
         for t, qpos, qvel, ov in frames:
@@ -252,8 +261,28 @@ def render(frames, model, path):
                      f"blue: samples  green: plan  orange: ref")
             cv2.putText(img, line1, (18, 498), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (240, 240, 240), 1, cv2.LINE_AA)
             cv2.putText(img, line2, (18, 526), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1, cv2.LINE_AA)
-            writer.write(img)
-    writer.release()
+            write(img)
+    close()
+
+
+def h264_writer(path, W, H):
+    """(write(bgr_frame), close()) for an H.264 MP4.
+
+    The system OpenCV encodes H.264; the venv's pip OpenCV can't, so it falls
+    back to the ffmpeg that ships with imageio-ffmpeg.
+    """
+    import cv2
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"avc1"), FPS, (W, H))
+    if writer.isOpened():
+        return writer.write, writer.release
+    try:
+        import imageio_ffmpeg
+    except ImportError:
+        raise RuntimeError("H.264 encoder unavailable: install imageio-ffmpeg") from None
+    gen = imageio_ffmpeg.write_frames(str(path), (W, H), pix_fmt_in="bgr24", fps=FPS, codec="libx264",
+                                      macro_block_size=4)
+    gen.send(None)                                   # start ffmpeg
+    return (lambda img: gen.send(np.ascontiguousarray(img))), gen.close
 
 
 def main():
@@ -262,6 +291,8 @@ def main():
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="override a RollConfig field, e.g. --set K=64 --set U_STD='(2.0, 2.0)'")
     p.add_argument("--out", type=Path, default=OUT)
+    p.add_argument("--backend", choices=["cpu", "jax"], default="cpu",
+                   help="cpu: mujoco.rollout threads (mppi.py); jax: MJX Warp on the GPU (m20_mppi_jax)")
     args = p.parse_args()
 
     overrides = {}
@@ -271,7 +302,7 @@ def main():
     cfg = replace(RollConfig(), **overrides)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    log, frames, plant_model = run(cfg, args.video)
+    log, frames, plant_model = run(cfg, args.video, args.backend)
     summarize(log, cfg)
     np.save(args.out / "log.npy", log)
     plot(log, args.out / "plots.png")

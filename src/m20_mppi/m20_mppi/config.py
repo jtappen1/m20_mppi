@@ -11,10 +11,10 @@ from dataclasses import dataclass
 class RollConfig:
     # Sizes
     NU: int = 2                # controls: [left, right] forward wheel speed in rad/s; front and rear on a side share it
-    K: int = 128               # sampled control sequences (the lab's T)
-    H: int = 12                # control steps in the horizon
-    DT: float = 0.05           # control step [s]; the horizon is H * DT = 0.6 s
-    SIM_DT: float = 0.005      # MuJoCo physics step inside the rollouts [s]; must equal the timestep in M20_MPPI.xml
+    K: int = 512               # sampled control sequences (the lab's T); 512 fits the GPU's 15 ms budget, use ~64-128 on the CPU
+    H: int = 20                # control steps in the horizon
+    DT: float = 0.02           # control step [s]; the horizon is H * DT = 0.4 s
+    SIM_DT: float = 0.02       # MuJoCo physics step inside the rollouts [s]; must equal the timestep in M20_MPPI.xml
     NTHREAD: int = 16          # threads for mujoco.rollout
 
     # Sampling
@@ -49,6 +49,14 @@ class RollConfig:
     Z_STAND: float = 0.5632    # base height once standing [m]
 
     NOISE_ALPHA: float = 0.9   # correlation of the noise between neighbouring steps (0 = white noise)
+
+    SOLVER_ITERS: int = 100       # max solver iterations per physics steps
+    SOLVER_LS_ITERS: int = 50     # max line-search steps per iteration
+
+    # MuJoCo Warp buffers, sized once at startup
+    NCON_PER_SAMPLE: int = 32     # contact slots per sample; the buffer is shared, NCON_PER_SAMPLE * K in total
+    NJMAX: int = 320              # constraint rows per sample (4 per contact + 1 per joint at its limit)
+
 
 
     def __post_init__(self):

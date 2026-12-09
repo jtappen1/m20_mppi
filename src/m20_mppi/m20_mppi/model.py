@@ -18,7 +18,7 @@ STATE_SPEC = mujoco.mjtState.mjSTATE_FULLPHYSICS
 def load_mppi_model(xml_path, cfg: RollConfig) -> mujoco.MjModel:
     """Load M20_MPPI.xml, set its timestep from cfg, and check its PD gains match cfg.
 
-    The timestep comes from cfg.SIM_DT (the XML's 0.005 is just the default), so
+    The timestep comes from cfg.SIM_DT (the XML's 0.02 is just the default), so
     benchmarks and model checks can try other steps. The gains must match what
     sdk_deploy sends, so a mismatch raises instead of being overwritten.
     """

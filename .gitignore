@@ -2,6 +2,9 @@
 /install/
 /log/
 
+# Python 3.11 JAX/MJX venv (a symlink to /data/john/venvs/m20_mppi on this machine)
+/.venv
+
 # Python bytecode
 __pycache__/
 *.pyc
