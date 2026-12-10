@@ -119,10 +119,14 @@ class WalkConfig(MPPIConfig):
 
     TIE_WHEELS: bool = False   # hl copies fl and hr copies fr (the rolling regression)
     LEG_MARGIN: float = 0.1    # leg targets stay this far inside the joint ranges [rad]
+    LEG_DELTA_MAX: tuple = (0.15, 0.5, 0.5)   # leg targets stay within this of STAND_Q [rad]: hipx, hipy, knee (safety;
+                                              # hipy / knee wide enough to lift a wheel, hipx tight so a leg can't tuck under)
 
     # Costs for the legs, added to the shared tracking and wheel terms.
     # R / Rd / W_TAU apply to wheel speed in rad/s (ACTION_SCALE * a), as in rolling.
-    W_POSTURE: float = 2.0     # sum over legs of (q - STAND_Q)^2, actual joint angles [rad^2]
+    W_POSTURE: float = 10.0    # sum over legs of relu(|q - STAND_Q| - POSTURE_DEADBAND)^2, actual joint angles [rad^2]
+    POSTURE_DEADBAND: float = 0.15   # [rad]: sag and normal leg use cost nothing; only extreme poses do
+    W_ANGRATE: float = 2.0     # base roll and pitch rate, wx^2 + wy^2 (not yaw: that's the turn) [(rad/s)^2]
     W_LIMIT: float = 100.0     # hinge^2 within LEG_MARGIN of a joint limit [rad^2]
     W_CLEAR: float = 1000.0    # hinge^2 on wheel-centre distance below CLEAR_MIN [m^2]
     CLEAR_MIN: float = 0.25    # [m]; at stand, front-hind is ~0.7 m and left-right ~0.47 m

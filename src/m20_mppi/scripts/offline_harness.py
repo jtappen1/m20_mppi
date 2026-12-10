@@ -13,6 +13,12 @@ as the computer allows; plan time is measured and reported separately.
     python3 src/m20_mppi/scripts/offline_harness.py --video      # also an MP4
     python3 src/m20_mppi/scripts/offline_harness.py --set K=64 --set SIM_DT=0.01   # override RollConfig
     python3 src/m20_mppi/scripts/offline_harness.py --backend jax                  # MPPI on the GPU (MJX Warp)
+    python3 src/m20_mppi/scripts/offline_harness.py --backend jax --controller walk   # 16 controls (WalkConfig)
+
+--set applies to the config of the chosen controller (RollConfig or WalkConfig). The S1
+regression, walk with leg noise off and tied wheels:
+    ... --controller walk --set TIE_WHEELS=True \
+        --set "U_STD=(0,0,0,0.3, 0,0,0,0.3, 0,0,0,0.3, 0,0,0,0.3)"
 """
 import argparse
 import ast
@@ -28,7 +34,7 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")   # --backend ja
 import mujoco
 import numpy as np
 
-from m20_mppi.config import MPPIConfig, RollConfig
+from m20_mppi.config import MPPIConfig, RollConfig, WalkConfig
 from m20_mppi.model import LEG, WHEEL, M20Model, qpos_of
 from m20_mppi.mppi import Controller
 from m20_mppi.reference import Command
@@ -68,7 +74,7 @@ def euler(qpos):
 
 
 class Plant:
-    """M20.xml at 1 ms with Python PD: legs hold STAND_Q, wheels track a speed.
+    """M20.xml at 1 ms with Python PD: legs track position targets, wheels track a speed.
 
     The M20.xml file is left as it is; the wheel armature is set on the loaded model.
     """
@@ -81,8 +87,10 @@ class Plant:
         self.model.dof_armature[6 + WHEEL] = cfg.WHEEL_ARMATURE   # dofs: 6 free-joint, then the 16 joints
         self.data = mujoco.MjData(self.model)
         self.stand_q = np.array(cfg.STAND_Q)
-        self.wheel_target = np.zeros(4)          # joint velocities, MJCF signs
-        self.pending = deque()                   # (time it takes effect, wheel target), oldest first
+        self.target = np.zeros(16)               # leg angles [rad] and wheel speeds [rad/s], MJCF signs
+        self.target[LEG] = self.stand_q
+        self.pending = deque()                   # (time it takes effect, 16 targets), oldest first
+        self.leg_of_geom = self._leg_of_geom()
         d = self.data
         d.qpos[2], d.qpos[3] = cfg.Z_STAND, 1.0
         d.qpos[7 + LEG] = cfg.STAND_Q
@@ -91,24 +99,58 @@ class Plant:
             self.step()
         d.time = 0.0
 
+    def _leg_of_geom(self):
+        """Leg index (0-3: fl, fr, hl, hr) of each geom's body, or -1 for the base and the world."""
+        m = self.model
+        base = m.body("base_link").id
+        legs = [b for b in range(m.nbody) if m.body_parentid[b] == base]   # hipx body of each leg
+        leg_of_body = np.full(m.nbody, -1)
+        for b in range(m.nbody):
+            a = b
+            while a > 0 and a not in legs:
+                a = m.body_parentid[a]
+            if a in legs:
+                leg_of_body[b] = legs.index(a)
+        return leg_of_body[m.geom_bodyid]
+
+    def leg_contacts(self):
+        """Number of active contacts between geoms of two different legs."""
+        d, g = self.data, self.leg_of_geom
+        c1, c2 = g[d.contact.geom1[:d.ncon]], g[d.contact.geom2[:d.ncon]]
+        return int(np.sum((c1 >= 0) & (c2 >= 0) & (c1 != c2)))
+
+    def set_targets(self, ctrl16):
+        """16 targets in MJCF terms (leg angles [rad], wheel speeds [rad/s]). Take effect self.delay from now."""
+        self.pending.append((self.data.time + self.delay, np.array(ctrl16, dtype=float)))
+
     def set_wheels(self, u):
-        """u = [left, right] forward wheel speed [rad/s]. Takes effect self.delay from now."""
-        self.pending.append((self.data.time + self.delay, -np.asarray(u)[[0, 1, 0, 1]]))
+        """u = [left, right] forward wheel speed [rad/s], legs at stand. Takes effect self.delay from now."""
+        target = np.empty(16)
+        target[LEG] = self.stand_q
+        target[WHEEL] = -np.asarray(u)[[0, 1, 0, 1]]
+        self.set_targets(target)
 
     def step(self):
         cfg, d = self.cfg, self.data
         while self.pending and self.pending[0][0] <= d.time + 1e-9:
-            self.wheel_target = self.pending.popleft()[1]
+            self.target = self.pending.popleft()[1]
         q, qd = d.qpos[7:], d.qvel[6:]
         tau = np.empty(16)
-        tau[LEG] = cfg.KP_LEG * (self.stand_q - q[LEG]) - cfg.KD_LEG * qd[LEG]
-        tau[WHEEL] = cfg.KD_WHEEL * (self.wheel_target - qd[WHEEL])
+        tau[LEG] = cfg.KP_LEG * (self.target[LEG] - q[LEG]) - cfg.KD_LEG * qd[LEG]
+        tau[WHEEL] = cfg.KD_WHEEL * (self.target[WHEEL] - qd[WHEEL])
         d.ctrl[:] = tau                          # M20.xml's ctrlrange clips to the torque limits
         mujoco.mj_step(self.model, d)
 
 
-def run(cfg: RollConfig, video: bool, backend: str = "cpu", delay: float = PLANT_DELAY):
-    if backend == "jax":
+def run(cfg: MPPIConfig, video: bool, backend: str = "cpu", delay: float = PLANT_DELAY,
+        controller: str = "roll"):
+    walk = controller == "walk"
+    if walk:
+        from m20_mppi_jax.model_mjx import M20ModelWalking
+        from m20_mppi_jax.mppi_walk import WalkController
+        model = M20ModelWalking(MJCF / "M20_MPPI.xml", cfg)
+        ctrl = WalkController(model, cfg)
+    elif backend == "jax":
         from m20_mppi_jax.model_mjx import M20Model as M20ModelMJX     # imported here so the CPU path needs no JAX
         from m20_mppi_jax.mppi_jax import Controller as ControllerJAX
         model = M20ModelMJX(MJCF / "M20_MPPI.xml", cfg)
@@ -126,19 +168,26 @@ def run(cfg: RollConfig, video: bool, backend: str = "cpu", delay: float = PLANT
         t = d.time
         _, cmd, label = command_at(t)
         t0 = time.perf_counter()
-        u = ctrl.step(t, d.qpos.copy(), d.qvel.copy(), cmd)
+        out = ctrl.step(t, d.qpos.copy(), d.qvel.copy(), cmd)
         plan_ms = 1e3 * (time.perf_counter() - t0)
-        plant.set_wheels(u)
+        if walk:
+            plant.set_targets(out)
+            u = -np.array([out[[3, 11]].mean(), out[[7, 15]].mean()])   # [left, right] forward speed [rad/s]
+        else:
+            plant.set_wheels(out)
+            u = out
 
         yaw, pitch = euler(d.qpos)
         v_fwd = d.qvel[0] * np.cos(yaw) + d.qvel[1] * np.sin(yaw)
-        log.append([t, cmd.v, cmd.w, v_fwd, d.qvel[5], yaw, pitch, d.qpos[0], d.qpos[1],
-                    u[0], u[1], plan_ms])
+        leg_dev = np.abs(d.qpos[7 + LEG] - plant.stand_q).max()
+        row = [t, cmd.v, cmd.w, v_fwd, d.qvel[5], yaw, pitch, d.qpos[0], d.qpos[1],
+               u[0], u[1], plan_ms, leg_dev, 0, np.hypot(d.qvel[3], d.qvel[4])]
 
         overlay = None
         if video:
-            best = np.argsort(-np.asarray(ctrl.w).sum(axis=1))[:25]
-            if backend == "jax":
+            w = np.asarray(ctrl.w)
+            best = np.argsort(-(w if w.ndim == 1 else w.sum(axis=1)))[:25]
+            if walk or backend == "jax":
                 X_plan = ctrl.plan_path(d.qpos, d.qvel)
             else:
                 X_plan = model.rollout(model.state(d.qpos, d.qvel), ctrl.U[None])[0]
@@ -147,9 +196,11 @@ def run(cfg: RollConfig, video: bool, backend: str = "cpu", delay: float = PLANT
                            text=(label, cmd, u, plan_ms))
         for _ in range(steps_per_tick):
             plant.step()
+            row[13] = max(row[13], plant.leg_contacts())
             step_count += 1
             if video and step_count % steps_per_frame == 0:
                 frames.append((d.time, d.qpos.copy(), d.qvel.copy(), overlay))
+        log.append(row)
     model.close()
     return np.array(log), frames, plant.model
 
@@ -177,9 +228,16 @@ def summarize(log, cfg):
     target("arc: yaw-rate error RMS", np.sqrt(np.mean((wz[m] - 0.3) ** 2)), 0.1, "rad/s")
     target("pitch: max", np.degrees(np.max(np.abs(pitch))), 3.0, "deg")
     target("plan time: p95", np.percentile(plan_ms[1:], 95), 15.0, "ms")
+    if isinstance(cfg, WalkConfig):
+        target("legs: max deviation from stand", log[:, 12].max(), 0.1, "rad")
+        target("leg-leg contacts (max at once)", log[:, 13].max(), 0.0, "")
+    if log.shape[1] > 14:
+        print(f"  info  body roll/pitch rate RMS (jitter)      {np.sqrt(np.mean(log[1:, 14] ** 2)):7.3f} rad/s")
 
     print(f"\nK={cfg.K}  H={cfg.H}  SIM_DT={cfg.SIM_DT}  threads={cfg.NTHREAD}  LAMBDA={cfg.LAMBDA}"
-          + (f"  NOISE_ALPHA={cfg.NOISE_ALPHA}" if isinstance(cfg, RollConfig) else "") + f"  R={cfg.R}")
+          + (f"  NOISE_ALPHA={cfg.NOISE_ALPHA}" if isinstance(cfg, RollConfig) else "")
+          + (f"  WEIGHTING={cfg.WEIGHTING}  TIE_WHEELS={cfg.TIE_WHEELS}" if isinstance(cfg, WalkConfig) else "")
+          + f"  R={cfg.R}")
     for name, value, limit, unit, ok in results:
         print(f"  {'PASS' if ok else 'FAIL'}  {name:40s} {value:7.3f} {unit:6s} (target <= {limit})")
     return results
@@ -301,10 +359,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--video", action="store_true", help="also render an MP4")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                   help="override a RollConfig field, e.g. --set K=64 --set U_STD='(2.0, 2.0)'")
+                   help="override a config field (RollConfig or WalkConfig, per --controller), "
+                        "e.g. --set K=64 --set U_STD='(2.0, 2.0)'")
     p.add_argument("--out", type=Path, default=OUT)
     p.add_argument("--backend", choices=["cpu", "jax"], default="cpu",
                    help="cpu: mujoco.rollout threads (mppi.py); jax: MJX Warp on the GPU (m20_mppi_jax)")
+    p.add_argument("--controller", choices=["roll", "walk"], default="roll",
+                   help="roll: 2 wheel controls (RollConfig); walk: 16 controls as spline knots "
+                        "(WalkConfig, needs --backend jax)")
     p.add_argument("--plant-delay", type=float, default=PLANT_DELAY,
                    help=f"plant command delay [s], default {PLANT_DELAY}")
     args = p.parse_args()
@@ -313,10 +375,12 @@ def main():
     for item in args.set:
         key, value = item.split("=", 1)
         overrides[key] = ast.literal_eval(value)
-    cfg = replace(RollConfig(), **overrides)
+    if args.controller == "walk" and args.backend != "jax":
+        p.error("--controller walk needs --backend jax")
+    cfg = replace(WalkConfig() if args.controller == "walk" else RollConfig(), **overrides)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    log, frames, plant_model = run(cfg, args.video, args.backend, args.plant_delay)
+    log, frames, plant_model = run(cfg, args.video, args.backend, args.plant_delay, args.controller)
     summarize(log, cfg)
     np.save(args.out / "log.npy", log)
     plot(log, args.out / "plots.png")
