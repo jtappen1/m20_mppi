@@ -1,10 +1,11 @@
-"""The MPPI cost for rolling, in JAX. A line-for-line port of cost.py."""
+"""MPPI costs in JAX: rolling (a line-for-line port of cost.py), walking and stepping."""
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from m20_mppi.config import MPPIConfig, RollConfig
 from m20_mppi.model import LEG, WHEEL, qpos_of, qvel_of
+from m20_mppi_jax.gait import foot_ref, stance_mask
 
 # Wheel pairs for the clearance cost, as indices into P's 4 wheels (fl, fr, hl, hr)
 CLEAR_PAIRS = np.array([[0, 2], [1, 3],     # front-hind, same side
@@ -66,57 +67,123 @@ def cost(X, V, ref, cmd, cfg: RollConfig, u_prev):
     c = c + cfg.R * jnp.sum(V ** 2, axis=-1) + cfg.Rd * jnp.sum(dV ** 2, axis=-1)
     return c
 
-def cost_walk(X, P, V, ref, cmd, u_prev, cfg, leg_range):
-    """Walking cost of each control step of each rollout, shape (K, H).
+def leg_terms(X, P, V, u_prev, cfg, leg_range, q_nom=None, posture_w=None):
+    """Cost terms shared by walking and stepping, shape (K, H).
 
-    X: (K, H, 46) states.   
-    P: (K, H, 4, 3) wheel centres.   
-    V: (K, H, 16) actions (action units).
-    ref: (H, 3).   
-    cmd: jnp [v, w].   
-    u_prev: (16,) action sent last tick.   
-    leg_range: (12, 2) [rad].
+    Wheel effort, leg effort and smoothness, base roll / pitch rate, posture, joint limits
+    and wheel clearance. Arguments as in cost_walk. q_nom: the pose posture is measured from,
+    (12,) or (H, 12) [rad]; STAND_Q if None. posture_w: (H, 12) weight per joint and step on the
+    posture term; 1 if None.
     """
-    # 1. Body Tracking costs
-    c = state_cost(X, ref, cmd, cfg)
     q, qd = qpos_of(X), qvel_of(X)
 
-    # 2. Cost of action changes between steps
-    first = jnp.broadcast_to(u_prev, V[:, :1].shape) # Prepend the previous vector in so we can get differences for all steps
+    # Action changes between steps; u_prev is prepended so step 0 has one too
+    first = jnp.broadcast_to(u_prev, V[:, :1].shape)
     dV = jnp.diff(V, axis=1, prepend=first)                  # (K, H, 16)
 
-    # 3. Wheel effort costs
+    # Wheel effort, in rad/s as in rolling
     scale_w = jnp.asarray(cfg.ACTION_SCALE)[WHEEL]           # 5.0 each
     w_tgt = scale_w * V[..., WHEEL]                          # target wheel speed (K, H, 4)
     dw = scale_w * dV[..., WHEEL]
     tau = cfg.KD_WHEEL * (w_tgt - qd[..., 6 + WHEEL])        # wheel torque the PD would apply
-    c = c + cfg.R * jnp.sum(w_tgt ** 2, -1) + cfg.Rd * jnp.sum(dw ** 2, -1) + cfg.W_TAU * jnp.sum(tau ** 2, -1)
+    c = cfg.R * jnp.sum(w_tgt ** 2, -1) + cfg.Rd * jnp.sum(dw ** 2, -1) + cfg.W_TAU * jnp.sum(tau ** 2, -1)
 
-    # 4. Legs: Effort and smoothness in action  units
+    # Leg effort and smoothness, in action units
     c = c + cfg.R_LEG * jnp.sum(V[..., LEG] ** 2, -1) + cfg.RD_LEG * jnp.sum(dV[..., LEG] ** 2, -1)
 
     # Base angular rate: roll and pitch only, so turning (yaw) is free but body wobble costs
     c = c + cfg.W_ANGRATE * (qd[..., 3] ** 2 + qd[..., 4] ** 2)
 
-    # 5. Posture
+    # Posture: zero within POSTURE_DEADBAND of STAND_Q
     q_leg = q[..., 7 + LEG]
-    excess = jax.nn.relu(jnp.abs(q_leg - jnp.asarray(cfg.STAND_Q)) - cfg.POSTURE_DEADBAND)   # 0 within the deadband
-    c = c + cfg.W_POSTURE * jnp.sum(excess ** 2, -1)
+    q_nom = jnp.asarray(cfg.STAND_Q) if q_nom is None else q_nom
+    excess = jax.nn.relu(jnp.abs(q_leg - q_nom) - cfg.POSTURE_DEADBAND) ** 2
+    if posture_w is not None:
+        excess = excess * posture_w
+    c = c + cfg.W_POSTURE * jnp.sum(excess, -1)
 
-    # 6. Joint limits: zero until within LEG_MARGIN of a limit, then grows quadratically
+    # Joint limits: zero until within LEG_MARGIN of a limit, then grows quadratically
     lo = jnp.asarray(leg_range[:, 0]) + cfg.LEG_MARGIN
     hi = jnp.asarray(leg_range[:, 1]) - cfg.LEG_MARGIN
     c = c + cfg.W_LIMIT * jnp.sum(jax.nn.relu(q_leg - hi) ** 2 + jax.nn.relu(lo - q_leg) ** 2, -1)
 
-    # 7. Clearance: wheel centres closer than CLEAR_MIN in x-y
+    # Clearance: wheel centres closer than CLEAR_MIN in x-y
     xy = P[..., :2]                                          # (K, H, 4, 2)
     d = jnp.linalg.norm(xy[..., CLEAR_PAIRS[:, 0], :] - xy[..., CLEAR_PAIRS[:, 1], :], axis=-1)   # (K, H, 4)
     c = c + cfg.W_CLEAR * jnp.sum(jax.nn.relu(cfg.CLEAR_MIN - d) ** 2, -1)
     return c
 
 
+def cost_walk(X, P, V, ref, cmd, u_prev, cfg, leg_range):
+    """Walking cost of each control step of each rollout, shape (K, H).
+
+    X: (K, H, 46) states.
+    P: (K, H, 4, 3) wheel centres.
+    V: (K, H, 16) actions (action units).
+    ref: (H, 3).
+    cmd: jnp [v, w, vy] (vy unused here).
+    u_prev: (16,) action sent last tick.
+    leg_range: (12, 2) [rad].
+    """
+    return state_cost(X, ref, cmd, cfg) + leg_terms(X, P, V, u_prev, cfg, leg_range)
 
 
+def foot_cost(P, phase, z_stance, cfg):
+    """W_FOOT * sum over wheels of (wheel-centre height - gait reference)^2, shape (K, H).
+
+    P[:, h] is the wheels at h * DT, and phase[h] (H, 4) is the clock at the same time.
+    """
+    z_ref = foot_ref(phase, z_stance, cfg)                   # (H, 4)
+    return cfg.W_FOOT * jnp.sum((P[..., 2] - z_ref) ** 2, -1)
 
 
+def slip_cost(X, P, phase, cfg):
+    """W_SLIP * sum over stance wheels of wheel-centre speed^2, shape (K, H).
 
+    Speed over step h is (P[:, h+1] - P[:, h]) / DT, counted when the wheel is in stance at both
+    ends. "braked": the whole x-y speed. "rolling": only the part along the base's y axis (the
+    wheel axle at hipx 0), so rolling along the wheel is free. The last step has no speed: 0.
+    """
+    v = (P[:, 1:, :, :2] - P[:, :-1, :, :2]) / cfg.DT        # (K, H-1, 4, 2)
+    st = stance_mask(phase, cfg)
+    st = st[:-1] * st[1:]                                    # (H-1, 4)
+    if cfg.WHEEL_MODE == "rolling":
+        yaw = yaw_of(X[:, :-1])[..., None]                   # X[:, h] is the state at (h+1) * DT
+        s2 = (-jnp.sin(yaw) * v[..., 0] + jnp.cos(yaw) * v[..., 1]) ** 2
+    else:
+        s2 = jnp.sum(v ** 2, -1)
+    c = cfg.W_SLIP * jnp.sum(st * s2, -1)                    # (K, H-1)
+    return jnp.pad(c, ((0, 0), (0, 1)))
+
+
+def cost_gait(X, P, V, ref, cmd, u_prev, extra, z_stance, cfg, leg_range):
+    """Stepping cost of each control step of each rollout, shape (K, H).
+
+    As cost_walk, plus wheel height against the gait clock, stance slip, sideways speed,
+    along-track position, yaw rate, base vertical speed and (optionally) leg torque. extra = (phase (H, 4) from gait_phase, bias (H, 16) the swing
+    template in action units); posture is measured from STAND_Q + the template.
+    z_stance: wheel-centre height on the ground [m].   cmd: jnp [v, w, vy].
+    """
+    phase, bias = extra
+    q_nom = jnp.asarray(cfg.STAND_Q) + jnp.asarray(cfg.ACTION_SCALE)[LEG] * bias[:, LEG]   # (H, 12)
+    # Posture weight: hipx always 1; hipy / knee 1 in stance, SWING_POSTURE in swing. X[:, h] is at (h+1) * DT
+    st = stance_mask((phase + cfg.DT * cfg.GAIT_FREQ) % 1.0, cfg)                          # (H, 4)
+    w_leg = st + (1.0 - st) * cfg.SWING_POSTURE
+    posture_w = jnp.stack([jnp.ones_like(w_leg), w_leg, w_leg], axis=-1).reshape(-1, 12)   # (H, 12) hipx, hipy, knee
+    c = state_cost(X, ref, cmd, cfg) + leg_terms(X, P, V, u_prev, cfg, leg_range, q_nom, posture_w)
+    c = c + foot_cost(P, phase, z_stance, cfg) + slip_cost(X, P, phase, cfg)
+
+    # What state_cost leaves out: sideways speed, along-track position, yaw rate
+    q, qd = qpos_of(X), qvel_of(X)
+    yaw = yaw_of(X)
+    v_lat = -qd[..., 0] * jnp.sin(yaw) + qd[..., 1] * jnp.cos(yaw)
+    e_lon = jnp.cos(ref[:, 2]) * (q[..., 0] - ref[:, 0]) + jnp.sin(ref[:, 2]) * (q[..., 1] - ref[:, 1])
+    c = c + cfg.W_VY * (v_lat - cmd[2]) ** 2 + cfg.W_LON * e_lon ** 2 + cfg.W_WZ * (qd[..., 5] - cmd[1]) ** 2
+    c = c + cfg.W_VZ * qd[..., 2] ** 2                       # base bounce
+
+    if cfg.W_TAU_LEG > 0:                                    # leg PD torque, as the actuators apply it
+        scale = jnp.asarray(cfg.ACTION_SCALE)[LEG]
+        target = jnp.asarray(cfg.STAND_Q) + scale * V[..., LEG]
+        tau = cfg.KP_LEG * (target - q[..., 7 + LEG]) - cfg.KD_LEG * qd[..., 6 + LEG]
+        c = c + cfg.W_TAU_LEG * jnp.sum(tau ** 2, -1)
+    return c

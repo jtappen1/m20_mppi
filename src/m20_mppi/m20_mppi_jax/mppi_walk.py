@@ -2,11 +2,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from m20_mppi.config import WalkConfig
+from m20_mppi.config import GaitConfig, WalkConfig
 from m20_mppi.model import LEG, WHEEL
 from m20_mppi.model import yaw_of as yaw_of_np
 from m20_mppi.reference import Command, Reference
-from m20_mppi_jax.cost_jax import cost_walk
+from m20_mppi_jax.cost_jax import cost_gait, cost_walk
+from m20_mppi_jax.gait import gait_phase, stance_height, swing_template, template_actions
 from m20_mppi_jax.knots import interp_matrix, shift_knots
 
 def action_limits(cfg: WalkConfig, leg_range):
@@ -51,15 +52,19 @@ def weights(C, cfg: WalkConfig):
     return jax.nn.softmax(-S_norm / cfg.LAMBDA, axis=0)              # sums to 1 over the K samples
 
 
-def update(key, U, scale, x0, ref, cmd, u_prev, cfg: WalkConfig, model, B, lo, hi):
+def update(key, U, scale, x0, ref, cmd, u_prev, bias, extra, cfg: WalkConfig, model, B, lo, hi, cost_fn):
     """One MPPI pass. Returns (U_new (N_KNOT, 16), X (K, H, 46), P (K, H, 4, 3), w).
 
     scale multiplies the noise (annealing); it's a jnp scalar, so changing it doesn't recompile.
+    bias (H, 16) is added to every sample's actions (the gait's swing template; zeros for walking),
+    so U holds corrections to it. cost_fn(X, P, V, ref, cmd, u_prev, extra) -> (K, H) is the task's
+    cost; extra carries its per-tick inputs (arrays, or None), e.g. the gait phases.
     """
     knots = sample_knots(key, U, scale, lo, hi, cfg)                 # (K, N_KNOT, 16)
     V = jnp.einsum("hn,knu->khu", B, knots)                          # (K, H, 16) one action per step
+    V = jnp.clip(V + bias, lo, hi)
     X, P = model.rollout_ctrl(x0, model.to_ctrl(V))
-    C = cost_walk(X, P, V, ref, cmd, u_prev, cfg, model.leg_range)   # (K, H)
+    C = cost_fn(X, P, V, ref, cmd, u_prev, extra)                    # (K, H)
     w = weights(C, cfg)
     if cfg.WEIGHTING == "sample":
         U_new = jnp.einsum("k,knu->nu", w, knots)                    # one weight per sample: the gait stays whole
@@ -84,6 +89,7 @@ class WalkController:
         self.u_prev = np.zeros(cfg.NU)            # action sent last tick
         self.t_last = None
         self.X = self.P = self.w = self.ref = None   # kept from the last step() for plots
+        self.bias = np.zeros((cfg.H, cfg.NU))       # offset added to the actions this tick (_bias)
 
         # Built once: interpolation matrix and action limits
         self.B = interp_matrix(cfg)
@@ -92,12 +98,27 @@ class WalkController:
         self.stand_np = np.asarray(cfg.STAND_Q)
 
         B, lo, hi = (jnp.asarray(a, jnp.float32) for a in (self.B, self.lo, self.hi))
-        # cfg, model, B, lo, hi are fixed for the controller's life: closed over, so baked into the compiled code
-        self._update = jax.jit(lambda key, U, scale, x0, ref, cmd, u_prev:
-                               update(key, U, scale, x0, ref, cmd, u_prev, cfg, model, B, lo, hi))
-        self._plan = jax.jit(lambda x0, U: model.rollout_ctrl(
-            x0, model.to_ctrl(jnp.broadcast_to(B @ U, (cfg.K, cfg.H, cfg.NU))))[0][0])
+        cost_fn = self._cost_fn()
+        # cfg, model, B, lo, hi, cost_fn are fixed for the controller's life: closed over, so baked into the compiled code
+        self._update = jax.jit(lambda key, U, scale, x0, ref, cmd, u_prev, bias, extra:
+                               update(key, U, scale, x0, ref, cmd, u_prev, bias, extra, cfg, model, B, lo, hi,
+                                      cost_fn))
+        self._plan = jax.jit(lambda x0, U, bias: model.rollout_ctrl(
+            x0, model.to_ctrl(jnp.broadcast_to(jnp.clip(B @ U + bias, lo, hi), (cfg.K, cfg.H, cfg.NU))))[0][0])
         self._compile()
+
+    def _cost_fn(self):
+        """The task's cost, cost_fn(X, P, V, ref, cmd, u_prev, extra) -> (K, H). Subclasses replace it."""
+        cfg, leg_range = self.cfg, self.model.leg_range
+        return lambda X, P, V, ref, cmd, u_prev, extra: cost_walk(X, P, V, ref, cmd, u_prev, cfg, leg_range)
+
+    def _extra(self):
+        """Per-tick inputs to cost_fn, as GPU arrays (None: walking has none). Subclasses replace it."""
+        return None
+
+    def _bias(self) -> np.ndarray:
+        """Per-tick offset (H, 16) added to every sample's actions [action units]. Zeros for walking."""
+        return np.zeros((self.cfg.H, self.cfg.NU))
 
     def _compile(self):
         """Run update once on the stand state so jit compiles now, not on the first tick."""
@@ -108,7 +129,7 @@ class WalkController:
         x0 = self.model.state(qpos, np.zeros(22))
         z = lambda *s: jnp.zeros(s, jnp.float32)
         out = self._update(jax.random.PRNGKey(0), z(cfg.N_KNOT, cfg.NU), jnp.float32(1.0), x0,
-                           z(cfg.H, 3), z(2), z(cfg.NU))
+                           z(cfg.H, 3), z(3), z(cfg.NU), jnp.asarray(self._bias(), jnp.float32), self._extra())
         jax.block_until_ready(out)
 
     def step(self, t: float, qpos, qvel, cmd: Command) -> np.ndarray:
@@ -127,17 +148,20 @@ class WalkController:
         # Inputs to the GPU as arrays, so new values don't recompile
         x0 = self.model.state(qpos, qvel)
         ref = jnp.asarray(self.ref, jnp.float32)
-        cmd_a = jnp.array([cmd.v, cmd.w], jnp.float32)
+        cmd_a = jnp.array([cmd.v, cmd.w, cmd.vy], jnp.float32)
         u_prev = jnp.asarray(self.u_prev, jnp.float32)
         U = jnp.asarray(self.U, jnp.float32)
+        self.bias = self._bias()
+        bias = jnp.asarray(self.bias, jnp.float32)
+        extra = self._extra()
         n_pass = cfg.N_ANNEAL_FIRST if first else cfg.N_ANNEAL
         for i in range(n_pass):                  # pass i uses noise x ANNEAL_DECAY**i
             self.key, sub = jax.random.split(self.key)
             U, self.X, self.P, self.w = self._update(sub, U, jnp.float32(cfg.ANNEAL_DECAY ** i),
-                                                     x0, ref, cmd_a, u_prev)
+                                                     x0, ref, cmd_a, u_prev, bias, extra)
 
         self.U = np.asarray(jax.device_get(U), dtype=float)   # waits for the GPU
-        a0 = self.U[0]                           # action at step 0 (row 0 of B is knot 0)
+        a0 = np.clip(self.U[0] + self.bias[0], self.lo, self.hi)   # action at step 0 (row 0 of B is knot 0)
         self.u_prev = a0.copy()
         ctrl16 = self.scale_np * a0              # action units -> rad / rad/s
         ctrl16[LEG] += self.stand_np
@@ -146,4 +170,37 @@ class WalkController:
     def plan_path(self, qpos, qvel) -> np.ndarray:
         """States (H, 46) from rolling out the current plan U from (qpos, qvel). For plots and video."""
         x0 = self.model.state(qpos, qvel)
-        return np.asarray(self._plan(x0, jnp.asarray(self.U, jnp.float32)))
+        return np.asarray(self._plan(x0, jnp.asarray(self.U, jnp.float32), jnp.asarray(self.bias, jnp.float32)))
+
+
+class GaitController(WalkController):
+    """Stepping on a gait clock (docs/gait_plan.md). Same shape as WalkController.
+
+    The clock t_gait starts at 0 on the first tick and advances with the plant time, so the
+    rollouts see the phases each leg will really be in. Each tick the phases at the H rollout
+    steps go to the GPU as an (H, 4) array, so a new clock time never recompiles.
+    """
+
+    def __init__(self, model, cfg: GaitConfig, seed: int = 0):
+        self.t_gait = 0.0
+        self.phase = gait_phase(0.0, cfg)          # (H, 4) phases of the last tick, kept for logs
+        self.z_stance = stance_height(model.model, model.wheel_body)
+        self.swing_offsets = swing_template(model.model, model.wheel_body, cfg)   # (4, 2) [rad] at apex
+        super().__init__(model, cfg, seed)
+
+    def _cost_fn(self):
+        cfg, leg_range, z_stance = self.cfg, self.model.leg_range, self.z_stance
+        return lambda X, P, V, ref, cmd, u_prev, extra: cost_gait(X, P, V, ref, cmd, u_prev, extra,
+                                                                  z_stance, cfg, leg_range)
+
+    def _bias(self) -> np.ndarray:
+        return template_actions(self.phase, self.swing_offsets, self.cfg)
+
+    def _extra(self):
+        return jnp.asarray(self.phase, jnp.float32), jnp.asarray(self.bias, jnp.float32)   # step() sets self.bias
+
+    def step(self, t: float, qpos, qvel, cmd: Command) -> np.ndarray:
+        """Advance the clock to t, then plan as WalkController does."""
+        self.t_gait += 0.0 if self.t_last is None else t - self.t_last
+        self.phase = gait_phase(self.t_gait, self.cfg)
+        return super().step(t, qpos, qvel, cmd)

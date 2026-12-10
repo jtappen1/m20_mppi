@@ -4,6 +4,7 @@ MPPIConfig holds what every task shares: sizes, the model (gains, nominal pose,
 solver, Warp buffers) and the tracking costs. Each task subclasses it:
   RollConfig  Phase 1: legs held at the nominal pose, wheels sampled as [left, right].
   WalkConfig  16 controls in the RL policy's action units, sampled as spline knots.
+  GaitConfig  WalkConfig plus a gait clock and the stepping costs.
 This mirrors MPPIConfig in the ESE 6150 Lab 8 node. The classes are frozen, so make a
 variant with dataclasses.replace(RollConfig(), K=64) rather than editing a field.
 """
@@ -114,7 +115,7 @@ class WalkConfig(MPPIConfig):
     # Weighting and annealing
     WEIGHTING: str = "sample"  # "sample": one weight per sample; "knot": per knot, from the cost-to-go at its time
     N_ANNEAL: int = 1          # MPPI passes per tick (each pass is a full rollout, ~13 ms at K=512)
-    N_ANNEAL_FIRST: int = 8    # passes on the first tick
+    N_ANNEAL_FIRST: int = 1    # passes on the first tick
     ANNEAL_DECAY: float = 0.5  # noise scale x this per pass
 
     TIE_WHEELS: bool = False   # hl copies fl and hr copies fr (the rolling regression)
@@ -141,3 +142,63 @@ class WalkConfig(MPPIConfig):
             raise ValueError(f"{self.N_KNOT} knots {self.DT_KNOT} s apart don't cover the {self.HORIZON} s horizon")
         if self.WEIGHTING not in ("sample", "knot"):
             raise ValueError(f"WEIGHTING must be 'sample' or 'knot', not {self.WEIGHTING!r}")
+
+
+@dataclass(frozen=True)
+class GaitConfig(WalkConfig):
+    """Stepping from a gait clock (docs/gait_plan.md): a trot, wheels held or rolling in stance.
+
+    Wheel kd stays at the RL's 0.6, so a wheel target of 0 is only a weak damper
+    (0.6 Nm per rad/s). The wheels are sampled in both modes: MPPI holds a stance
+    wheel by commanding a counter-speed, torque = KD_WHEEL * (target - speed).
+    To pin the wheel targets at 0 instead, set the wheel entries of U_STD to 0.
+    """
+    # Wheels
+    WHEEL_MODE: str = "braked"   # "braked": stance slip costs in every direction; "rolling": sideways only
+
+    # Search: the swing is learned from the costs (no template), which takes more of it than walking.
+    # Plan time is ~37 ms at these settings, over the 15 ms budget: performance first, cost later.
+    K: int = 2048
+    N_ANNEAL: int = 2            # passes per tick, the second at ANNEAL_DECAY x the noise
+    U_STD: tuple = (0.4, 1.2, 1.2, 0.3) * 4   # [action]: hipy / knee 0.3 rad, enough to find a lift
+
+    # Knots: a swing is ~0.2 s, so knots are closer than in walking; still a 0.4 s horizon
+    N_KNOT: int = 9
+    DT_KNOT: float = 0.05
+
+    # Leg targets may reach the swing apex: about hipy 0.39 and knee 0.78 rad from STAND_Q
+    LEG_DELTA_MAX: tuple = (0.15, 0.6, 1.0)   # hipx, hipy, knee [rad]
+
+    # Gait clock: each leg's phase is (t * GAIT_FREQ + offset) mod 1, stance while phase < DUTY
+    GAIT_FREQ: float = 2.0       # [Hz]; the 0.4 s horizon covers 0.8 of a cycle
+    DUTY: float = 0.5            # 0.25 s swings; 0.6 (0.2 s) bounced the body ~40% more
+    GAIT_OFFSET: tuple = (0.0, 0.5, 0.5, 0.0)   # fl, fr, hl, hr: trot
+    SWING_APEX: float = 0.08     # peak wheel lift above stance height [m]
+    SWING_PROFILE: str = "sine"  # lift shape across the swing: "sine" sin(pi s) (DIAL / MJPC; full speed at
+                                 # lift-off and touchdown) or "cosine" (1 - cos(2 pi s)) / 2 (zero speed at both ends)
+    SWING_TEMPLATE: float = 0.0  # swing legs get a fixed hipy / knee bump (gait.swing_template) times this,
+                                 # and MPPI samples corrections to it; 0 = off (the swing comes from the costs).
+                                 # Posture is measured from it.
+    SWING_POSTURE: float = 0.0   # posture weight on swing legs' hipy / knee, x W_POSTURE (0: free, so the foot
+                                 # cost shapes the swing; a full lift is ~0.78 rad of knee). hipx always counts.
+
+    # Costs, added to WalkConfig's
+    W_FOOT: float = 2000.0       # wheel-centre height error from the gait reference [m^2]
+    W_SLIP: float = 2.0          # stance wheel-centre speed [(m/s)^2]: sideways only when rolling
+    W_VY: float = 10.0           # sideways speed error [(m/s)^2]
+    W_LON: float = 50.0          # along-track distance from the reference [m^2] (state_cost has only speed)
+    W_WZ: float = 2.0            # yaw-rate error from the command [(rad/s)^2]: the wobble; it blocked lifting
+                                 # only while W_FOOT was 200
+    W_VZ: float = 0.0            # base vertical speed [(m/s)^2]: body bounce; 5 trims it ~10%, 30 costs lift
+    W_TAU_LEG: float = 0.0       # leg PD torque [(Nm)^2], optional
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.WHEEL_MODE not in ("braked", "rolling"):
+            raise ValueError(f"WHEEL_MODE must be 'braked' or 'rolling', not {self.WHEEL_MODE!r}")
+        if self.SWING_PROFILE not in ("sine", "cosine"):
+            raise ValueError(f"SWING_PROFILE must be 'sine' or 'cosine', not {self.SWING_PROFILE!r}")
+        if not 0.0 < self.DUTY < 1.0:
+            raise ValueError(f"DUTY ({self.DUTY}) must be between 0 and 1")
+        if len(self.GAIT_OFFSET) != 4:
+            raise ValueError(f"GAIT_OFFSET needs 4 phases (fl, fr, hl, hr), has {len(self.GAIT_OFFSET)}")
