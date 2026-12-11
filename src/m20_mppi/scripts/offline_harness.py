@@ -41,7 +41,7 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")   # --backend ja
 import mujoco
 import numpy as np
 
-from m20_mppi.config import GaitConfig, HybridConfig, MPPIConfig, RollConfig, WalkConfig
+from m20_mppi.config import GaitConfig, HybridConfig, MPPIConfig, RollConfig, RollStepConfig, WalkConfig
 from m20_mppi.model import LEG, WHEEL, M20Model, qpos_of
 from m20_mppi.mppi import Controller
 from m20_mppi.reference import Command
@@ -177,20 +177,21 @@ class Plant:
 
 
 def run(cfg: MPPIConfig, video: bool, backend: str = "cpu", delay: float = PLANT_DELAY,
-        controller: str = "roll", script_name: str = "drive", slow: float = 1.0):
+        controller: str = "roll", script_name: str = "drive", slow: float = 1.0, seed: int = 0,
+        plant=None, scenario=None):
     """Run the script. Returns (log, glog, frames, plant model); glog is the gait log (None unless gait).
 
     glog rows: t, phase at t (4), wheel-centre z at t (4), highest wheel z over the tick (4),
     wheel x-y at t (8, fl x y, fr x y, ...), sideways base speed, base tilt [deg].
     """
-    script, t_end = SCRIPTS[script_name]
-    walk = controller in ("walk", "gait", "hybrid")
+    script, t_end = SCRIPTS[script_name] if scenario is None else scenario
+    walk = controller in ("walk", "gait", "hybrid", "roll_step")
     gait = controller == "gait"
     if walk:
         from m20_mppi_jax.model_mjx import M20ModelWalking
-        from m20_mppi_jax.mppi_walk import GaitController, HybridController, WalkController
+        from m20_mppi_jax.mppi_walk import GaitController, HybridController, RollStepController, WalkController
         model = M20ModelWalking(MJCF / "M20_MPPI.xml", cfg)
-        ctrl = {"walk": WalkController, "gait": GaitController, "hybrid": HybridController}[controller](model, cfg)
+        ctrl = {"walk": WalkController, "gait": GaitController, "hybrid": HybridController, "roll_step": RollStepController}[controller](model, cfg, seed=seed)
     elif backend == "jax":
         from m20_mppi_jax.model_mjx import M20Model as M20ModelMJX     # imported here so the CPU path needs no JAX
         from m20_mppi_jax.mppi_jax import Controller as ControllerJAX
@@ -199,7 +200,8 @@ def run(cfg: MPPIConfig, video: bool, backend: str = "cpu", delay: float = PLANT
     else:
         model = M20Model(MJCF / "M20_MPPI.xml", cfg)
         ctrl = Controller(model, cfg)
-    plant = Plant(cfg, delay)
+    if plant is None:
+        plant = Plant(cfg, delay)
     d = plant.data
     steps_per_tick = round(CONTROL_PERIOD / PLANT_DT)
     steps_per_frame = max(1, round(1.0 / FPS / PLANT_DT * slow))   # slow < 1: more frames per sim second
@@ -563,10 +565,10 @@ def main():
                    help="output folder, default log/offline_harness/<date>/<controller>_<script>")
     p.add_argument("--backend", choices=["cpu", "jax"], default="cpu",
                    help="cpu: mujoco.rollout threads (mppi.py); jax: MJX Warp on the GPU (m20_mppi_jax)")
-    p.add_argument("--controller", choices=["roll", "walk", "gait", "hybrid"], default="roll",
+    p.add_argument("--controller", choices=["roll", "walk", "gait", "hybrid", "roll_step"], default="roll",
                    help="roll: 2 wheel controls (RollConfig); walk: 16 controls as spline knots "
                         "(WalkConfig); gait: walk plus a gait clock (GaitConfig); hybrid: rolls, steps when it pays "
-                        "(HybridConfig). All but roll need --backend jax")
+                        "(HybridConfig); roll_step: roll straight and step on turns. All but roll need --backend jax")
     p.add_argument("--script", choices=list(SCRIPTS), default=None,
                    help="command sequence: drive (default for roll and walk), inplace (default for gait), walk")
     p.add_argument("--plant-delay", type=float, default=PLANT_DELAY,
@@ -582,7 +584,7 @@ def main():
     script_name = args.script or ("inplace" if args.controller == "gait" else "drive")
     if args.out is None:
         args.out = OUT / date.today().isoformat() / f"{args.controller}_{script_name}"
-    base = {"roll": RollConfig, "walk": WalkConfig, "gait": GaitConfig, "hybrid": HybridConfig}[args.controller]()
+    base = {"roll": RollConfig, "walk": WalkConfig, "gait": GaitConfig, "hybrid": HybridConfig, "roll_step": RollStepConfig}[args.controller]()
     cfg = replace(base, **overrides)
 
     args.out.mkdir(parents=True, exist_ok=True)

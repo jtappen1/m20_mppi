@@ -292,3 +292,26 @@ class HybridConfig(WalkConfig):
     # smooth
     Rd: float = 0.0              # wheel speed change between steps [(rad/s)^2]
     RD_LEG: float = 0.0          # leg action change between steps [action^2]
+
+
+@dataclass(frozen=True)
+class RollStepConfig(HybridConfig):
+    """Straight rolling with the tuned walking gait blended in on turns."""
+    LAMBDA: float = 0.5          # single-seed idle/roll/pivot check: lower body and target jitter
+    GAIT_W_FULL: float = 0.5       # fully stepping at this absolute yaw command [rad/s]
+    WHEEL_HOLD_RATE: float = 8.0   # [1/s] wheel-angle error to speed target when held; 0 gives velocity damping only
+
+    IDLE_POSTURE: float = 1.0   # predicted joint-angle error outside a 0.05 rad tolerance
+    IDLE_NOISE: float = 0.25    # leg exploration fraction at rest
+    IDLE_WHEEL_STD: float = 0.1 # wheel action exploration at rest
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not 0 <= self.IDLE_POSTURE < float("inf") or not 0 < self.IDLE_NOISE <= 1 or not 0 <= self.IDLE_WHEEL_STD < float("inf"):
+            raise ValueError("Invalid idle posture or sampling settings")
+        if not 0 < self.GAIT_W_FULL < float("inf"):
+            raise ValueError("GAIT_W_FULL must be finite and positive for roll-step")
+        if not 0 <= self.WHEEL_HOLD_RATE < float("inf"):
+            raise ValueError("WHEEL_HOLD_RATE must be finite and nonnegative")
+        if any(self.U_STD[3::4]):
+            raise ValueError("Roll-step supplies wheel targets directly; wheel sampling noise must be zero")

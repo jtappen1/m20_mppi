@@ -2,10 +2,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from m20_mppi.config import GaitConfig, HybridConfig, WalkConfig
+from m20_mppi.config import GaitConfig, HybridConfig, RollStepConfig, WalkConfig
 from m20_mppi.model import LEG, WHEEL
 from m20_mppi.model import yaw_of as yaw_of_np
 from m20_mppi.reference import Command, Reference
+from m20_mppi_jax.cost_jax import qpos_of
 from m20_mppi_jax.cost_jax import cost_hybrid, cost_gait, cost_walk
 from m20_mppi_jax.gait import gait_phase, stance_height, swing_template, template_actions
 from m20_mppi_jax.knots import interp_matrix, knot_sample_matrix, shift_knots
@@ -30,19 +31,22 @@ def action_limits(cfg: WalkConfig, leg_range):
     hi[WHEEL] = cfg.U_MAX / scale[WHEEL]
     return lo, hi
 
-def sample_knots(key, U, scale, lo, hi, cfg: WalkConfig):
-    """K noisy copies of the knots U (N_KNOT, 16), clipped to [lo, hi]. Sample 0 is U itself.
+def sample_knots(key, U, scale, lo, hi, cfg: WalkConfig, noise_std=None):
+    """Sample corrections around U, reserving sample 0 for the nominal plan.
+
+    Each row holds 16 action corrections.
 
     The knots are corrections to the bias, so lo and hi are the knots' limits: (N_KNOT, 16) from
     knot_limits, or (16,) when the bias is zero."""
     eps = jax.random.normal(key, (cfg.K, cfg.N_KNOT, cfg.NU))
     ramp = cfg.STD_KNOT0 + (1 - cfg.STD_KNOT0) * np.minimum(np.arange(cfg.N_KNOT), 2) / 2   # knot 0 STD_KNOT0, 1 from knot 2
-    knots = U + eps * jnp.asarray(ramp[:, None] * np.asarray(cfg.U_STD), jnp.float32) * scale
+    base_std = jnp.asarray(cfg.U_STD, jnp.float32) if noise_std is None else noise_std
+    std = jnp.asarray(ramp[:, None], jnp.float32) * base_std * scale
+    knots = U + eps * std
     if cfg.TIE_WHEELS:                                   # hl copies fl, hr copies fr (rolling's left / right)
         knots = knots.at[..., 11].set(knots[..., 3]).at[..., 15].set(knots[..., 7])
     knots = jnp.clip(knots, lo, hi)
     return knots.at[0].set(U)
-
 
 
 def weights(C, cfg: WalkConfig):
@@ -67,7 +71,7 @@ def knot_limits(bias, lo, hi, cfg: WalkConfig):
 
 
 def update(key, U, scale, x0, ref, cmd, u_prev, bias, extra, cfg: WalkConfig, model, B, lo, hi, cost_fn):
-    """One MPPI pass. Returns (U_new (N_KNOT, 16), X (K, H, 46), P (K, H, 4, 3), w, breakdown).
+    """One MPPI pass. Returns (U_new (same shape as U), X (K, H, 46), P (K, H, 4, 3), w, breakdown).
 
     scale multiplies the noise (annealing); it's a jnp scalar, so changing it doesn't recompile.
     bias (H, 16) is added to every sample's actions (the gait's swing template, the hybrid's CROUCH pose; zeros for walking
@@ -76,8 +80,14 @@ def update(key, U, scale, x0, ref, cmd, u_prev, bias, extra, cfg: WalkConfig, mo
     instead return its terms by name, {name: (K, H)}; breakdown is then each term summed over the
     horizon and averaged over the samples with the MPPI weights (what the new plan pays for it).
     """
-    knots = sample_knots(key, U, scale, *knot_limits(bias, lo, hi, cfg), cfg)   # (K, N_KNOT, 16)
-    V = jnp.einsum("hn,knu->khu", B, knots)                          # (K, H, 16) one action per step
+    noise_std = None
+    if isinstance(cfg, RollStepConfig):
+        idle = extra[2]
+        noise_std = jnp.asarray(cfg.U_STD) * (1 - idle * (1 - cfg.IDLE_NOISE))
+        noise_std = noise_std.at[WHEEL].set(idle * cfg.IDLE_WHEEL_STD)
+        U = U.at[:, WHEEL].multiply(idle)
+    knots = sample_knots(key, U, scale, *knot_limits(bias, lo, hi, cfg), cfg, noise_std)
+    V = jnp.einsum("hn,knu->khu", B, knots)                                  # (K, H, 16) one action per step
     V = jnp.clip(V + bias, lo, hi)
     X, P = model.rollout_ctrl(x0, model.to_ctrl(V))
     C = cost_fn(X, P, V, ref, cmd, u_prev, extra)                    # (K, H), or {name: (K, H)}
@@ -262,9 +272,65 @@ class HybridController(WalkController):
     def _extra(self):
         return jnp.asarray(self.phase, jnp.float32), jnp.float32(self.blend)
 
+    def _gait_blend(self, cmd):
+        return 1.0 if self.cfg.GAIT_W_FULL == 0 else min(1.0, abs(cmd.w) / self.cfg.GAIT_W_FULL)
+
     def step(self, t: float, qpos, qvel, cmd: Command) -> np.ndarray:
         """Advance the clock to t and set the blend from cmd, then plan as WalkController does."""
         self.t_gait += 0.0 if self.t_last is None else t - self.t_last
         self.phase = gait_phase(self.t_gait, self.cfg)
-        self.blend = 1.0 if self.cfg.GAIT_W_FULL == 0 else min(1.0, abs(cmd.w) / self.cfg.GAIT_W_FULL)
+        self.blend = self._gait_blend(cmd)
+        return super().step(t, qpos, qvel, cmd)
+
+
+class RollStepController(HybridController):
+    """Roll and step with prescribed wheel bias; optimize wheel corrections and posture at idle."""
+
+    def __init__(self, model, cfg: RollStepConfig, seed: int = 0):
+        self.idle = 0.0
+        self.freeze_wheels = False  # operator override: step even for straight commands
+        self.hold_angles = None
+        self.wheel_actions = np.zeros(4)
+        super().__init__(model, cfg, seed)
+
+    def _gait_blend(self, cmd):
+        if self.freeze_wheels or cmd.vy != 0:
+            return 1.0
+        return super()._gait_blend(cmd)
+
+    def _bias(self):
+        bias = super()._bias()
+        bias[:, WHEEL] = self.wheel_actions
+        return bias
+
+    def _extra(self):
+        return (*super()._extra(), jnp.float32(self.idle))
+
+    def _cost_fn(self):
+        original = super()._cost_fn()
+        target = jnp.asarray(self.cfg.STAND_Q) + jnp.asarray(self.cfg.ACTION_SCALE)[LEG] * jnp.asarray(self.pose)[LEG]
+        def cost(X, P, V, ref, cmd, u_prev, extra):
+            terms = original(X, P, V, ref, cmd, u_prev, extra[:2])
+            error = jnp.maximum(jnp.abs(qpos_of(X)[..., 7 + LEG] - target) - 0.05, 0)
+            terms["idle_posture"] = extra[2] * self.cfg.IDLE_POSTURE * jnp.sum(error ** 2, axis=-1)
+            return terms
+        return cost
+
+    def step(self, t, qpos, qvel, cmd):
+        dt = self.cfg.DT if self.t_last is None else max(0., t - self.t_last)
+        desired_idle = float(not self.freeze_wheels and max(abs(cmd.v), abs(cmd.w), abs(cmd.vy)) < 1e-6)
+        self.idle = min(1., self.idle + dt / 0.5) if desired_idle else 0.
+        blend = self._gait_blend(cmd)
+        if desired_idle:
+            self.hold_angles = None
+            speed = np.zeros(4)
+        elif blend == 1.0 or cmd.v == 0:
+            angles = qpos[7 + WHEEL]
+            if self.hold_angles is None:
+                self.hold_angles = angles.copy()
+            speed = self.cfg.WHEEL_HOLD_RATE * (self.hold_angles - angles)
+        else:
+            self.hold_angles = None
+            speed = -(1.0 - blend) * cmd.v / self.z_stance
+        self.wheel_actions = np.clip(speed, self.cfg.U_MIN, self.cfg.U_MAX) / self.scale_np[WHEEL]
         return super().step(t, qpos, qvel, cmd)
