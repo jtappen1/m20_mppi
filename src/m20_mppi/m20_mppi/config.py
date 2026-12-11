@@ -233,10 +233,9 @@ class HybridConfig(WalkConfig):
     """
     # Search
     K: int = 2048
-    # Noise from scripts/noise_check.py (cost off, legs only, STD_KNOT0 ramp, from the settled crouch): x1.25 of the earlier
-    # (0.4, 0.6, 1.6): 14% of the action range, 2% of knots clipped (knee 6%), no rollouts fail, 98% lift a wheel > 2 cm and
-    # 81% > 5 cm, base spread 6 cm and 7 deg in 0.4 s. x1: 53% > 5 cm; x1.5: knee 10% clipped, 0.6% fail. noise_check
-    U_STD: tuple = (0.5, 0.75, 2.0, 0.0) * 4   # [action]: hipx 0.06, hipy 0.19, knee 0.5 rad; wheels 0: held at 0 speed
+    # 95% of the original walking noise. With 45% stance and a 7 cm lift, straight runs have lower
+    # yaw-rate RMS and vertical jerk at both 0.3 and 0.6 m/s (log/offline_harness/body_smoothness).
+    U_STD: tuple = (0.475, 0.7125, 1.9, 0.0) * 4   # hipx, hipy, knee, wheel [action]
     N_KNOT: int = 9
     DT_KNOT: float = 0.05
     LEG_DELTA_MAX: tuple = (0.15, 0.8, 1.4)   # hipx, hipy, knee [rad] from STAND_Q (not from the CROUCH pose)
@@ -258,9 +257,9 @@ class HybridConfig(WalkConfig):
     # commanded yaw rate, so 0 rolling straight and 1 turning at GAIT_W_FULL or faster; GAIT_W_FULL 0: always 1.
     GAIT_W_FULL: float = 0.0     # [rad/s]; 0 = walking, the clock always on (0.5 rolled straight and stepped on turns)
     GAIT_FREQ: float = 2.0       # [Hz]
-    DUTY: float = 0.5            # stance fraction of the cycle
+    DUTY: float = 0.45            # stance fraction of the cycle
     GAIT_OFFSET: tuple = (0.0, 0.5, 0.5, 0.0)   # fl, fr, hl, hr: trot (diagonal pairs)
-    SWING_APEX: float = 0.06     # [m] wheel lift at mid-swing
+    SWING_APEX: float = 0.07     # [m] wheel lift at mid-swing
     SWING_PROFILE: str = "sine"  # sin(pi s) across the swing, as DIAL-MPC
     SWING_TEMPLATE: float = 1.5  # swing legs' bias gets the hipy / knee bump to SWING_APEX (from the crouch, IK) x this
                                  # x the blend; MPPI samples corrections to it. 0 = off (the swing comes from the noise).
