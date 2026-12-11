@@ -2,13 +2,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from m20_mppi.config import GaitConfig, WalkConfig
+from m20_mppi.config import GaitConfig, HybridConfig, WalkConfig
 from m20_mppi.model import LEG, WHEEL
 from m20_mppi.model import yaw_of as yaw_of_np
 from m20_mppi.reference import Command, Reference
-from m20_mppi_jax.cost_jax import cost_gait, cost_walk
+from m20_mppi_jax.cost_jax import cost_hybrid, cost_gait, cost_walk
 from m20_mppi_jax.gait import gait_phase, stance_height, swing_template, template_actions
-from m20_mppi_jax.knots import interp_matrix, shift_knots
+from m20_mppi_jax.knots import interp_matrix, knot_sample_matrix, shift_knots
+from m20_mppi_jax.pose import leg_offsets, pose_actions, settled
 
 def action_limits(cfg: WalkConfig, leg_range):
     """Lower and upper limits on each of the 16 actions [action units], as (16,) arrays.
@@ -30,9 +31,13 @@ def action_limits(cfg: WalkConfig, leg_range):
     return lo, hi
 
 def sample_knots(key, U, scale, lo, hi, cfg: WalkConfig):
-    """K noisy copies of the knots U (N_KNOT, 16), clipped to [lo, hi]. Sample 0 is U itself."""
+    """K noisy copies of the knots U (N_KNOT, 16), clipped to [lo, hi]. Sample 0 is U itself.
+
+    The knots are corrections to the bias, so lo and hi are the knots' limits: (N_KNOT, 16) from
+    knot_limits, or (16,) when the bias is zero."""
     eps = jax.random.normal(key, (cfg.K, cfg.N_KNOT, cfg.NU))
-    knots = U + eps * jnp.asarray(cfg.U_STD) * scale
+    ramp = cfg.STD_KNOT0 + (1 - cfg.STD_KNOT0) * np.minimum(np.arange(cfg.N_KNOT), 2) / 2   # knot 0 STD_KNOT0, 1 from knot 2
+    knots = U + eps * jnp.asarray(ramp[:, None] * np.asarray(cfg.U_STD), jnp.float32) * scale
     if cfg.TIE_WHEELS:                                   # hl copies fl, hr copies fr (rolling's left / right)
         knots = knots.at[..., 11].set(knots[..., 3]).at[..., 15].set(knots[..., 7])
     knots = jnp.clip(knots, lo, hi)
@@ -48,29 +53,44 @@ def weights(C, cfg: WalkConfig):
         S_togo = jnp.cumsum(C[:, ::-1], axis=1)[:, ::-1]             # cost-to-go from each step (K, H)
         steps = [min(round(n * cfg.DT_KNOT / cfg.DT), cfg.H - 1) for n in range(cfg.N_KNOT)]
         S = S_togo[:, jnp.array(steps)]                              # cost-to-go from each knot's step (K, N_KNOT)
-    S_norm = (S - S.min(axis=0)) / (S.max(axis=0) - S.min(axis=0) + 1e-9)   # -> [0, 1] over the K samples
+    lo = S.min(axis=0)
+    spread = S.std(axis=0) if cfg.COST_SCALE == "std" else S.max(axis=0) - lo
+    S_norm = (S - lo) / (spread + 1e-9)                              # best sample 0; "range": worst 1
     return jax.nn.softmax(-S_norm / cfg.LAMBDA, axis=0)              # sums to 1 over the K samples
 
 
+def knot_limits(bias, lo, hi, cfg: WalkConfig):
+    """Limits (N_KNOT, 16) on the knots: the action limits lo, hi (16,) minus the bias (H, 16) at each
+    knot's time, so knot + bias stays within [lo, hi]."""
+    bias_k = jnp.asarray(knot_sample_matrix(cfg), jnp.float32) @ bias
+    return lo - bias_k, hi - bias_k
+
+
 def update(key, U, scale, x0, ref, cmd, u_prev, bias, extra, cfg: WalkConfig, model, B, lo, hi, cost_fn):
-    """One MPPI pass. Returns (U_new (N_KNOT, 16), X (K, H, 46), P (K, H, 4, 3), w).
+    """One MPPI pass. Returns (U_new (N_KNOT, 16), X (K, H, 46), P (K, H, 4, 3), w, breakdown).
 
     scale multiplies the noise (annealing); it's a jnp scalar, so changing it doesn't recompile.
-    bias (H, 16) is added to every sample's actions (the gait's swing template; zeros for walking),
-    so U holds corrections to it. cost_fn(X, P, V, ref, cmd, u_prev, extra) -> (K, H) is the task's
-    cost; extra carries its per-tick inputs (arrays, or None), e.g. the gait phases.
+    bias (H, 16) is added to every sample's actions (the gait's swing template, the hybrid's CROUCH pose; zeros for walking
+    and the hybrid), so U holds corrections to it, and the knots are clipped to the limits minus it. cost_fn(X, P, V, ref, cmd, u_prev, extra) -> (K, H) is the task's
+    cost; extra carries its per-tick inputs (arrays, or None), e.g. the gait phases. cost_fn may
+    instead return its terms by name, {name: (K, H)}; breakdown is then each term summed over the
+    horizon and averaged over the samples with the MPPI weights (what the new plan pays for it).
     """
-    knots = sample_knots(key, U, scale, lo, hi, cfg)                 # (K, N_KNOT, 16)
+    knots = sample_knots(key, U, scale, *knot_limits(bias, lo, hi, cfg), cfg)   # (K, N_KNOT, 16)
     V = jnp.einsum("hn,knu->khu", B, knots)                          # (K, H, 16) one action per step
     V = jnp.clip(V + bias, lo, hi)
     X, P = model.rollout_ctrl(x0, model.to_ctrl(V))
-    C = cost_fn(X, P, V, ref, cmd, u_prev, extra)                    # (K, H)
+    C = cost_fn(X, P, V, ref, cmd, u_prev, extra)                    # (K, H), or {name: (K, H)}
+    terms = C if isinstance(C, dict) else {"total": C}
+    C = sum(terms.values())
     w = weights(C, cfg)
+    w_s = w if cfg.WEIGHTING == "sample" else w.mean(axis=1)         # one weight per sample (K,)
+    breakdown = {k: jnp.sum(w_s * t.sum(axis=1)) for k, t in terms.items()}
     if cfg.WEIGHTING == "sample":
         U_new = jnp.einsum("k,knu->nu", w, knots)                    # one weight per sample: the gait stays whole
     else:
         U_new = jnp.einsum("kn,knu->nu", w, knots)                   # each knot weighted by its own cost-to-go
-    return U_new, X, P, w
+    return U_new, X, P, w, breakdown
 
 
 class WalkController:
@@ -90,6 +110,7 @@ class WalkController:
         self.t_last = None
         self.X = self.P = self.w = self.ref = None   # kept from the last step() for plots
         self.bias = np.zeros((cfg.H, cfg.NU))       # offset added to the actions this tick (_bias)
+        self.breakdown = {}                         # cost of the new plan by term, from the last pass
 
         # Built once: interpolation matrix and action limits
         self.B = interp_matrix(cfg)
@@ -157,10 +178,11 @@ class WalkController:
         n_pass = cfg.N_ANNEAL_FIRST if first else cfg.N_ANNEAL
         for i in range(n_pass):                  # pass i uses noise x ANNEAL_DECAY**i
             self.key, sub = jax.random.split(self.key)
-            U, self.X, self.P, self.w = self._update(sub, U, jnp.float32(cfg.ANNEAL_DECAY ** i),
-                                                     x0, ref, cmd_a, u_prev, bias, extra)
+            U, self.X, self.P, self.w, bd = self._update(sub, U, jnp.float32(cfg.ANNEAL_DECAY ** i),
+                                                         x0, ref, cmd_a, u_prev, bias, extra)
 
         self.U = np.asarray(jax.device_get(U), dtype=float)   # waits for the GPU
+        self.breakdown = {k: float(v) for k, v in jax.device_get(bd).items()}
         a0 = np.clip(self.U[0] + self.bias[0], self.lo, self.hi)   # action at step 0 (row 0 of B is knot 0)
         self.u_prev = a0.copy()
         ctrl16 = self.scale_np * a0              # action units -> rad / rad/s
@@ -203,4 +225,46 @@ class GaitController(WalkController):
         """Advance the clock to t, then plan as WalkController does."""
         self.t_gait += 0.0 if self.t_last is None else t - self.t_last
         self.phase = gait_phase(self.t_gait, self.cfg)
+        return super().step(t, qpos, qvel, cmd)
+
+
+class HybridController(WalkController):
+    """Walks, or rolls straight and steps on turns (HybridConfig): the four-term cost_hybrid, with a trot clock's wheel-height
+    reference blended in by the commanded yaw rate (0 straight, 1 at GAIT_W_FULL or faster; always 1 if GAIT_W_FULL is 0).
+
+    Actions are corrections to the CROUCH pose (the bias; 0 = STAND_Q); the height and footprint references are
+    where that pose settles.
+    The clock starts at 0 on the first tick and runs with the plant time, whatever the blend.
+    """
+
+    def __init__(self, model, cfg: HybridConfig, seed: int = 0):
+        self.t_gait = 0.0
+        self.phase = gait_phase(0.0, cfg)                                     # (H, 4) this tick's clock
+        self.blend = 0.0                                                      # gait weight from the command
+        self.z_stance = stance_height(model.model, model.wheel_body)          # wheel-centre height on the ground [m]
+        crouch = leg_offsets(model.model, model.wheel_body, cfg, cfg.CROUCH)                       # (4, 2) [rad]
+        self.pose = pose_actions(crouch, cfg)                                                     # (16,) [action]
+        # Swing apex from the crouch (4, 2) [rad]: the wheel SWING_APEX higher, same x under the hip
+        self.swing_offsets = leg_offsets(model.model, model.wheel_body, cfg, cfg.CROUCH + cfg.SWING_APEX) - crouch
+        # Footprint (4, 2) [m] and base height [m] the pose settles to under load, in the rollout model
+        self.foot_nom, self.z_nom = settled(model.model, model.wheel_body, cfg, self.pose)
+        super().__init__(model, cfg, seed)
+
+    def _bias(self) -> np.ndarray:
+        """The pose, plus the swing template (gait.template_actions, x SWING_TEMPLATE x the blend) on swing legs."""
+        swing = template_actions(self.phase, self.swing_offsets, self.cfg) * self.blend
+        return np.tile(self.pose, (self.cfg.H, 1)) + swing
+
+    def _cost_fn(self):
+        cfg, foot, z, zs = self.cfg, jnp.asarray(self.foot_nom, jnp.float32), self.z_nom, self.z_stance
+        return lambda X, P, V, ref, cmd, u_prev, extra: cost_hybrid(X, P, V, ref, cmd, u_prev, cfg, foot, z, zs, *extra)
+
+    def _extra(self):
+        return jnp.asarray(self.phase, jnp.float32), jnp.float32(self.blend)
+
+    def step(self, t: float, qpos, qvel, cmd: Command) -> np.ndarray:
+        """Advance the clock to t and set the blend from cmd, then plan as WalkController does."""
+        self.t_gait += 0.0 if self.t_last is None else t - self.t_last
+        self.phase = gait_phase(self.t_gait, self.cfg)
+        self.blend = 1.0 if self.cfg.GAIT_W_FULL == 0 else min(1.0, abs(cmd.w) / self.cfg.GAIT_W_FULL)
         return super().step(t, qpos, qvel, cmd)

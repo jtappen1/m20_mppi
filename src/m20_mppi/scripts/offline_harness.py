@@ -31,6 +31,7 @@ import ast
 import os
 import time
 from collections import deque
+from datetime import date
 from dataclasses import replace
 from pathlib import Path
 
@@ -40,14 +41,14 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")   # --backend ja
 import mujoco
 import numpy as np
 
-from m20_mppi.config import GaitConfig, MPPIConfig, RollConfig, WalkConfig
+from m20_mppi.config import GaitConfig, HybridConfig, MPPIConfig, RollConfig, WalkConfig
 from m20_mppi.model import LEG, WHEEL, M20Model, qpos_of
 from m20_mppi.mppi import Controller
 from m20_mppi.reference import Command
 
 ROOT = Path(__file__).resolve().parents[3]  # src/m20_mppi/scripts/ -> repo root
 MJCF = ROOT / "src/M20_sdk_deploy/M20_description/m20_mjcf/mjcf"
-OUT = ROOT / "log/offline_harness"
+OUT = ROOT / "log/offline_harness"   # default output: OUT / <date> / <controller>_<script>
 
 PLANT_DT = 0.001        # the flat sim's physics step
 PLANT_DELAY = 0.010     # command delay [s]; RL training draws 5-15 ms, the robot measured 10-12 ms
@@ -183,13 +184,13 @@ def run(cfg: MPPIConfig, video: bool, backend: str = "cpu", delay: float = PLANT
     wheel x-y at t (8, fl x y, fr x y, ...), sideways base speed, base tilt [deg].
     """
     script, t_end = SCRIPTS[script_name]
-    walk = controller in ("walk", "gait")
+    walk = controller in ("walk", "gait", "hybrid")
     gait = controller == "gait"
     if walk:
         from m20_mppi_jax.model_mjx import M20ModelWalking
-        from m20_mppi_jax.mppi_walk import GaitController, WalkController
+        from m20_mppi_jax.mppi_walk import GaitController, HybridController, WalkController
         model = M20ModelWalking(MJCF / "M20_MPPI.xml", cfg)
-        ctrl = (GaitController if gait else WalkController)(model, cfg)
+        ctrl = {"walk": WalkController, "gait": GaitController, "hybrid": HybridController}[controller](model, cfg)
     elif backend == "jax":
         from m20_mppi_jax.model_mjx import M20Model as M20ModelMJX     # imported here so the CPU path needs no JAX
         from m20_mppi_jax.mppi_jax import Controller as ControllerJAX
@@ -478,7 +479,7 @@ def add_path(scene, pts, rgba, width, z):
         scene.ngeom += 1
 
 
-def render(frames, model, path, title="MPPI wheels", camera=(3.0, 150.0, -50.0), slow=1.0):
+def render(frames, model, path, title="MPPI wheels", camera=(2.5, 120.0, -20.0), slow=1.0):
     """camera: (distance [m], azimuth [deg], elevation [deg]). slow: playback speed, shown when not 1."""
     import cv2
     W, H = 960, 540
@@ -554,16 +555,18 @@ def main():
     p.add_argument("--slow", type=float, default=1.0, help="video playback speed, e.g. 0.25 for slow motion")
     p.add_argument("--camera", type=float, nargs=3, default=None, metavar=("DIST", "AZIM", "ELEV"),
                    help="video camera: distance [m], azimuth and elevation [deg]; "
-                        "default 3 150 -50, or 2.2 120 -20 (a low side view) for gait")
+                        "default 2.5 120 -20, a low side view")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="override a config field (RollConfig, WalkConfig or GaitConfig, per --controller), "
                         "e.g. --set K=64 --set U_STD='(2.0, 2.0)'")
-    p.add_argument("--out", type=Path, default=OUT)
+    p.add_argument("--out", type=Path, default=None,
+                   help="output folder, default log/offline_harness/<date>/<controller>_<script>")
     p.add_argument("--backend", choices=["cpu", "jax"], default="cpu",
                    help="cpu: mujoco.rollout threads (mppi.py); jax: MJX Warp on the GPU (m20_mppi_jax)")
-    p.add_argument("--controller", choices=["roll", "walk", "gait"], default="roll",
+    p.add_argument("--controller", choices=["roll", "walk", "gait", "hybrid"], default="roll",
                    help="roll: 2 wheel controls (RollConfig); walk: 16 controls as spline knots "
-                        "(WalkConfig); gait: walk plus a gait clock (GaitConfig). walk and gait need --backend jax")
+                        "(WalkConfig); gait: walk plus a gait clock (GaitConfig); hybrid: rolls, steps when it pays "
+                        "(HybridConfig). All but roll need --backend jax")
     p.add_argument("--script", choices=list(SCRIPTS), default=None,
                    help="command sequence: drive (default for roll and walk), inplace (default for gait), walk")
     p.add_argument("--plant-delay", type=float, default=PLANT_DELAY,
@@ -574,10 +577,12 @@ def main():
     for item in args.set:
         key, value = item.split("=", 1)
         overrides[key] = ast.literal_eval(value)
-    if args.controller in ("walk", "gait") and args.backend != "jax":
+    if args.controller != "roll" and args.backend != "jax":
         p.error(f"--controller {args.controller} needs --backend jax")
     script_name = args.script or ("inplace" if args.controller == "gait" else "drive")
-    base = {"roll": RollConfig, "walk": WalkConfig, "gait": GaitConfig}[args.controller]()
+    if args.out is None:
+        args.out = OUT / date.today().isoformat() / f"{args.controller}_{script_name}"
+    base = {"roll": RollConfig, "walk": WalkConfig, "gait": GaitConfig, "hybrid": HybridConfig}[args.controller]()
     cfg = replace(base, **overrides)
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -594,9 +599,8 @@ def main():
         print(f"wrote {args.out / 'gait.png'} and {args.out / 'gait_log.npy'}")
     if args.video:
         name = "mppi_gait" if args.controller == "gait" else "mppi_wheels"
-        camera = args.camera or ((2.2, 120.0, -20.0) if glog is not None else (3.0, 150.0, -50.0))
         render(frames, plant_model, args.out / f"{name}.mp4", title="MPPI gait" if glog is not None else "MPPI wheels",
-               camera=camera, slow=args.slow)
+               camera=args.camera or (2.5, 120.0, -20.0), slow=args.slow)
         print(f"wrote {args.out / f'{name}.mp4'}")
 
 

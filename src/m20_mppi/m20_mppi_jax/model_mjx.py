@@ -57,7 +57,18 @@ class M20Model:
         m = load_mppi_model(xml_path, cfg)
         m.opt.iterations = cfg.SOLVER_ITERS
         m.opt.ls_iterations = cfg.SOLVER_LS_ITERS
+
+        # Rollouts collide only the wheels with the floor.
+        # Legs and body pass through each other and the floor here; the plant and the robot keep every contact.
+        wheel_bodies = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, name) for name in WHEEL_BODIES]
+        keep = np.isin(m.geom_bodyid, wheel_bodies) | (m.geom_type == mujoco.mjtGeom.mjGEOM_PLANE)
+        m.geom_contype[~keep] = 0
+        m.geom_conaffinity[~keep] = 0
+
         self.mx = mjx.put_model(m, impl="warp")
+        # Don't warn when a sample hits SOLVER_ITERS: each such sample prints from the GPU, which costs more than
+        # the iterations saved (_solve_done 0.35 -> 4.8 ms per tick at 4 iterations)
+        self.mx = self.mx.replace(opt=self.mx.opt.replace(_impl=self.mx.opt._impl.replace(warn_overflow=0)))
 
         #  The normal MuJoCo model
         self.model = m

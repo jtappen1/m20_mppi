@@ -33,3 +33,16 @@ def shift_knots(u, dt, cfg) -> np.ndarray:
 
 
 
+
+
+def knot_sample_matrix(cfg) -> np.ndarray:
+    """(N_KNOT, H): A @ x is a per-step signal x (H, ...) at the knot times, linear between steps and
+    held at the last step past the horizon. Used to put the per-step bias into the knots' frame."""
+    s = np.clip(np.round(np.arange(cfg.N_KNOT) * cfg.DT_KNOT / cfg.DT, 9), 0, cfg.H - 1)
+    n = np.clip(np.floor(s).astype(int), 0, cfg.H - 2)
+    f = s - n
+    A = np.zeros((cfg.N_KNOT, cfg.H))
+    rows = np.arange(cfg.N_KNOT)
+    A[rows, n] = 1 - f
+    A[rows, n + 1] = f
+    return A
