@@ -190,9 +190,9 @@ def cost_gait(X, P, V, ref, cmd, u_prev, extra, z_stance, cfg, leg_range):
 
 
 # Hybrid cost: each term's components, and the config weight on each
-HYBRID_TERMS = {"track": ("v", "wz", "pos", "heading", "z", "tilt"), "stance": ("foot_xy", "foot_z", "qd_leg"),
+HYBRID_TERMS = {"track": ("v", "wz", "pos", "heading", "z", "tilt", "angrate"), "stance": ("foot_xy", "foot_z", "qd_leg"),
                 "energy": ("tau_leg", "tau_wheel"), "smooth": ("d_wheel", "d_leg")}
-HYBRID_WEIGHTS = {"v": "W_V", "wz": "W_WZ", "pos": "W_POS", "heading": "W_HEADING", "z": "W_Z", "tilt": "W_TILT",
+HYBRID_WEIGHTS = {"v": "W_V", "wz": "W_WZ", "pos": "W_POS", "heading": "W_HEADING", "z": "W_Z", "tilt": "W_TILT", "angrate": "W_ANGRATE",
                   "foot_xy": "W_FOOT_XY", "foot_z": "W_FOOT_Z", "qd_leg": "W_QD_LEG", "tau_leg": "W_TAU_LEG", "tau_wheel": "W_TAU",
                   "d_wheel": "Rd", "d_leg": "RD_LEG"}
 
@@ -206,6 +206,7 @@ def hybrid_components(X, P, V, ref, cmd, u_prev, cfg, foot_nom, z_nom, z_stance,
     heading  heading error from the reference [rad^2]
     z        height error from z_nom [m^2]
     tilt     qx^2 + qy^2 of the base quaternion, sin^2(tilt / 2); DIAL-MPC's upright |R z - z|^2 is 4x this
+    angrate  base roll and pitch rate, wx^2 + wy^2 [(rad/s)^2]
     foot_xy  wheel-centre x-y offset from foot_nom (base heading frame), summed over wheels [m^2]
     foot_z   wheel-centre height from the gait clock's reference (gait.foot_ref), summed over wheels [m^2]
     qd_leg   leg joint speed, summed over the 12 joints [(rad/s)^2]
@@ -227,6 +228,7 @@ def hybrid_components(X, P, V, ref, cmd, u_prev, cfg, foot_nom, z_nom, z_stance,
     out["heading"] = wrap_angle(yaw - ref[:, 2]) ** 2
     out["z"] = (q[..., 2] - z_nom) ** 2
     out["tilt"] = q[..., 4] ** 2 + q[..., 5] ** 2
+    out["angrate"] = qd[..., 3] ** 2 + qd[..., 4] ** 2
 
     dx, dy = P[..., 0] - q[..., 0, None], P[..., 1] - q[..., 1, None]      # (K, H, 4) wheel minus base, world
     fx, fy = c[..., None] * dx + s[..., None] * dy, -s[..., None] * dx + c[..., None] * dy

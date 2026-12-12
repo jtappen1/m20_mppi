@@ -229,7 +229,7 @@ class HybridConfig(WalkConfig):
         smooth  action change between steps.
     The nominal pose is CROUCH (0 = the stand, STAND_Q): it is the action bias, and the height and footprint
     references are where the rollout model settles holding it (pose.settled, sag included).
-    WalkConfig's other leg costs (W_POSTURE, W_ANGRATE, W_LIMIT, W_CLEAR, R_LEG) and R, W_LAT are unused here.
+    WalkConfig's other leg costs (W_POSTURE, W_LIMIT, W_CLEAR, R_LEG) and R, W_LAT are unused here.
     """
     # Search
     K: int = 2048
@@ -282,6 +282,7 @@ class HybridConfig(WalkConfig):
     W_HEADING: float = 1.0       # heading error [rad^2]                                   sigma 0.97
     W_Z: float = 14.0            # height error from the settled pose [m^2]                sigma 0.073
     W_TILT: float = 3.2          # qx^2 + qy^2 of the base quaternion                      sigma 0.31
+    W_ANGRATE: float = 0.0       # base roll and pitch rate, wx^2 + wy^2 [(rad/s)^2]
     # stance
     W_FOOT_Z: float = 195.0      # wheel-centre height from the gait reference, summed [m^2], x the blend  sigma 0.15, priority 30
     W_FOOT_XY: float = 2.6       # wheel-centre x-y from its nominal footprint, summed [m^2] sigma 1.1, priority 3
@@ -304,7 +305,10 @@ class RollStepConfig(HybridConfig):
     GAIT_W_FULL: float = 0.2     # fully stepping at this absolute yaw command [rad/s]; without the template a partial blend
                                  # doesn't lift the wheels, so the robot doesn't turn
     SWING_TEMPLATE: float = 0.0  # off: the swing comes from the noise and the costs
-    W_TILT: float = 8.0          # vs 3.2, stepping: tilt -30%, rocking -15%, same turn rate and lift
+    GAIT_FREQ: float = 1.7       # [Hz]; vs 2.0 at the same apex: more lift and less rocking
+    SWING_APEX: float = 0.08     # [m] asked for; the plan averages many samples, so with 0.07 at 2 Hz some steps lifted < 1 cm
+    W_TILT: float = 15.0         # vs 8, stepping: tilt -25%, same turn rate and lift
+    W_ANGRATE: float = 0.05      # stepping: rocking -20%; 0.1 turns too slowly at 0.6 m/s, 0.2 stops stepping
 
     ROLL_POSTURE: float = 5.0   # crouch attraction while rolling, at every speed; fades to zero at full stepping
     ROLL_NOISE: float = 0.5     # leg exploration fraction while rolling; rises to 1 (U_STD) at full stepping
