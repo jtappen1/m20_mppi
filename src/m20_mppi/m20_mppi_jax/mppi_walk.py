@@ -83,11 +83,15 @@ def update(key, U, scale, x0, ref, cmd, u_prev, bias, extra, cfg: WalkConfig, mo
     noise_std = None
     if isinstance(cfg, RollStepConfig):
         idle = extra[2]
-        noise_std = jnp.asarray(cfg.U_STD) * (1 - idle * (1 - cfg.IDLE_NOISE))
-        noise_std = noise_std.at[WHEEL].set(idle * cfg.IDLE_WHEEL_STD)
-        U = U.at[:, WHEEL].multiply(idle)
+        moving = extra[1] + (1 - extra[1]) * cfg.ROLL_NOISE          # leg noise: ROLL_NOISE rolling, 1 at full stepping
+        noise_std = jnp.asarray(cfg.U_STD) * ((1 - idle) * moving + idle * cfg.IDLE_NOISE)
+        wheel_std = (1 - idle) * cfg.WHEEL_STD + idle * cfg.IDLE_WHEEL_STD
+        noise_std = noise_std.at[WHEEL].set(wheel_std * (1 - extra[3]))
+        if cfg.WHEEL_STD == 0:
+            U = U.at[:, WHEEL].multiply(idle)
+        U = U.at[:, WHEEL].multiply(1 - extra[3])
     knots = sample_knots(key, U, scale, *knot_limits(bias, lo, hi, cfg), cfg, noise_std)
-    V = jnp.einsum("hn,knu->khu", B, knots)                                  # (K, H, 16) one action per step
+    V = jnp.einsum("hn,knu->khu", B, knots)                          # (K, H, 16) one action per step
     V = jnp.clip(V + bias, lo, hi)
     X, P = model.rollout_ctrl(x0, model.to_ctrl(V))
     C = cost_fn(X, P, V, ref, cmd, u_prev, extra)                    # (K, H), or {name: (K, H)}
@@ -284,9 +288,10 @@ class HybridController(WalkController):
 
 
 class RollStepController(HybridController):
-    """Roll and step with prescribed wheel bias; optimize wheel corrections and posture at idle."""
+    """Optimize leg and wheel corrections around a rolling or wheel-hold bias."""
 
     def __init__(self, model, cfg: RollStepConfig, seed: int = 0):
+        self.previous_command = None
         self.idle = 0.0
         self.freeze_wheels = False  # operator override: step even for straight commands
         self.hold_angles = None
@@ -294,6 +299,8 @@ class RollStepController(HybridController):
         super().__init__(model, cfg, seed)
 
     def _gait_blend(self, cmd):
+        if max(abs(cmd.v), abs(cmd.w), abs(cmd.vy)) < 1e-6:
+            return 0.0
         if self.freeze_wheels or cmd.vy != 0:
             return 1.0
         return super()._gait_blend(cmd)
@@ -304,7 +311,7 @@ class RollStepController(HybridController):
         return bias
 
     def _extra(self):
-        return (*super()._extra(), jnp.float32(self.idle))
+        return (*super()._extra(), jnp.float32(self.idle), jnp.float32(self.freeze_wheels))
 
     def _cost_fn(self):
         original = super()._cost_fn()
@@ -312,13 +319,17 @@ class RollStepController(HybridController):
         def cost(X, P, V, ref, cmd, u_prev, extra):
             terms = original(X, P, V, ref, cmd, u_prev, extra[:2])
             error = jnp.maximum(jnp.abs(qpos_of(X)[..., 7 + LEG] - target) - 0.05, 0)
-            terms["idle_posture"] = extra[2] * self.cfg.IDLE_POSTURE * jnp.sum(error ** 2, axis=-1)
+            weight = extra[2] * self.cfg.IDLE_POSTURE + (1 - extra[2]) * (1 - extra[1]) * self.cfg.ROLL_POSTURE
+            terms["posture"] = weight * jnp.sum(error ** 2, axis=-1)
             return terms
         return cost
 
     def step(self, t, qpos, qvel, cmd):
+        if cmd != self.previous_command:
+            self.U[:, WHEEL] = 0.0
+            self.previous_command = cmd
         dt = self.cfg.DT if self.t_last is None else max(0., t - self.t_last)
-        desired_idle = float(not self.freeze_wheels and max(abs(cmd.v), abs(cmd.w), abs(cmd.vy)) < 1e-6)
+        desired_idle = float(max(abs(cmd.v), abs(cmd.w), abs(cmd.vy)) < 1e-6)
         self.idle = min(1., self.idle + dt / 0.5) if desired_idle else 0.
         blend = self._gait_blend(cmd)
         if desired_idle:
