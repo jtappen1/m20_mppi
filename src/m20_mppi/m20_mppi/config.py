@@ -296,10 +296,15 @@ class HybridConfig(WalkConfig):
 
 @dataclass(frozen=True)
 class RollStepConfig(HybridConfig):
-    """Straight rolling with the tuned walking gait blended in on turns."""
+    """Rolls straight and steps on turns. The wheels start from the commanded forward speed / wheel radius and MPPI
+    corrects them; the steps come from the costs alone (no swing template)."""
     LAMBDA: float = 0.5          # single-seed idle/roll/pivot check: lower body and target jitter
-    GAIT_W_FULL: float = 0.5       # fully stepping at this absolute yaw command [rad/s]
-    WHEEL_HOLD_RATE: float = 8.0   # [1/s] wheel-angle error to speed target when held; 0 gives velocity damping only
+    STEP_LAMBDA: float = 0.3     # temperature at full stepping, blended from LAMBDA: without the swing template, 0.5 averages
+                                 # the lift away (0.3 cm) and 0.2 rocks more
+    GAIT_W_FULL: float = 0.2     # fully stepping at this absolute yaw command [rad/s]; without the template a partial blend
+                                 # doesn't lift the wheels, so the robot doesn't turn
+    SWING_TEMPLATE: float = 0.0  # off: the swing comes from the noise and the costs
+    W_TILT: float = 8.0          # vs 3.2, stepping: tilt -30%, rocking -15%, same turn rate and lift
 
     ROLL_POSTURE: float = 5.0   # crouch attraction while rolling, at every speed; fades to zero at full stepping
     ROLL_NOISE: float = 0.5     # leg exploration fraction while rolling; rises to 1 (U_STD) at full stepping
@@ -314,8 +319,8 @@ class RollStepConfig(HybridConfig):
             raise ValueError("Invalid idle posture or sampling settings")
         if not 0 < self.GAIT_W_FULL < float("inf"):
             raise ValueError("GAIT_W_FULL must be finite and positive for roll-step")
-        if not 0 <= self.WHEEL_HOLD_RATE < float("inf"):
-            raise ValueError("WHEEL_HOLD_RATE must be finite and nonnegative")
+        if not 0 < self.STEP_LAMBDA < float("inf"):
+            raise ValueError("STEP_LAMBDA must be finite and positive")
         if not 0 <= self.ROLL_POSTURE < float("inf"):
             raise ValueError("ROLL_POSTURE must be finite and nonnegative")
         if not 0 < self.ROLL_NOISE <= 1:

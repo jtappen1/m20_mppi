@@ -49,8 +49,10 @@ def sample_knots(key, U, scale, lo, hi, cfg: WalkConfig, noise_std=None):
     return knots.at[0].set(U)
 
 
-def weights(C, cfg: WalkConfig):
-    """MPPI weights from step costs C (K, H). Returns w: (K,) for "sample", (K, N_KNOT) for "knot"."""
+def weights(C, cfg: WalkConfig, lam=None):
+    """MPPI weights from step costs C (K, H), at temperature lam (None: cfg.LAMBDA).
+    Returns w: (K,) for "sample", (K, N_KNOT) for "knot"."""
+    lam = cfg.LAMBDA if lam is None else lam
     if cfg.WEIGHTING == "sample":
         S = C.sum(axis=1)                                            # total cost of each sample (K,)
     else:
@@ -60,7 +62,7 @@ def weights(C, cfg: WalkConfig):
     lo = S.min(axis=0)
     spread = S.std(axis=0) if cfg.COST_SCALE == "std" else S.max(axis=0) - lo
     S_norm = (S - lo) / (spread + 1e-9)                              # best sample 0; "range": worst 1
-    return jax.nn.softmax(-S_norm / cfg.LAMBDA, axis=0)              # sums to 1 over the K samples
+    return jax.nn.softmax(-S_norm / lam, axis=0)                     # sums to 1 over the K samples
 
 
 def knot_limits(bias, lo, hi, cfg: WalkConfig):
@@ -80,9 +82,10 @@ def update(key, U, scale, x0, ref, cmd, u_prev, bias, extra, cfg: WalkConfig, mo
     instead return its terms by name, {name: (K, H)}; breakdown is then each term summed over the
     horizon and averaged over the samples with the MPPI weights (what the new plan pays for it).
     """
-    noise_std = None
+    noise_std = lam = None
     if isinstance(cfg, RollStepConfig):
         idle = extra[2]
+        lam = cfg.LAMBDA + (cfg.STEP_LAMBDA - cfg.LAMBDA) * extra[1]   # LAMBDA rolling, STEP_LAMBDA at full stepping
         moving = extra[1] + (1 - extra[1]) * cfg.ROLL_NOISE          # leg noise: ROLL_NOISE rolling, 1 at full stepping
         noise_std = jnp.asarray(cfg.U_STD) * ((1 - idle) * moving + idle * cfg.IDLE_NOISE)
         wheel_std = (1 - idle) * cfg.WHEEL_STD + idle * cfg.IDLE_WHEEL_STD
@@ -97,7 +100,7 @@ def update(key, U, scale, x0, ref, cmd, u_prev, bias, extra, cfg: WalkConfig, mo
     C = cost_fn(X, P, V, ref, cmd, u_prev, extra)                    # (K, H), or {name: (K, H)}
     terms = C if isinstance(C, dict) else {"total": C}
     C = sum(terms.values())
-    w = weights(C, cfg)
+    w = weights(C, cfg, lam)
     w_s = w if cfg.WEIGHTING == "sample" else w.mean(axis=1)         # one weight per sample (K,)
     breakdown = {k: jnp.sum(w_s * t.sum(axis=1)) for k, t in terms.items()}
     if cfg.WEIGHTING == "sample":
@@ -288,13 +291,12 @@ class HybridController(WalkController):
 
 
 class RollStepController(HybridController):
-    """Optimize leg and wheel corrections around a rolling or wheel-hold bias."""
+    """Optimize leg and wheel corrections around the crouch and the commanded rolling speed (0 with freeze_wheels)."""
 
     def __init__(self, model, cfg: RollStepConfig, seed: int = 0):
         self.previous_command = None
         self.idle = 0.0
         self.freeze_wheels = False  # operator override: step even for straight commands
-        self.hold_angles = None
         self.wheel_actions = np.zeros(4)
         super().__init__(model, cfg, seed)
 
@@ -331,17 +333,6 @@ class RollStepController(HybridController):
         dt = self.cfg.DT if self.t_last is None else max(0., t - self.t_last)
         desired_idle = float(max(abs(cmd.v), abs(cmd.w), abs(cmd.vy)) < 1e-6)
         self.idle = min(1., self.idle + dt / 0.5) if desired_idle else 0.
-        blend = self._gait_blend(cmd)
-        if desired_idle:
-            self.hold_angles = None
-            speed = np.zeros(4)
-        elif blend == 1.0 or cmd.v == 0:
-            angles = qpos[7 + WHEEL]
-            if self.hold_angles is None:
-                self.hold_angles = angles.copy()
-            speed = self.cfg.WHEEL_HOLD_RATE * (self.hold_angles - angles)
-        else:
-            self.hold_angles = None
-            speed = -(1.0 - blend) * cmd.v / self.z_stance
+        speed = 0.0 if self.freeze_wheels else -cmd.v / self.z_stance      # every wheel [rad/s], forward is negative
         self.wheel_actions = np.clip(speed, self.cfg.U_MIN, self.cfg.U_MAX) / self.scale_np[WHEEL]
         return super().step(t, qpos, qvel, cmd)
