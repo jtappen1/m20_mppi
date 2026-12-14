@@ -42,7 +42,11 @@ def sample_knots(key, U, scale, lo, hi, cfg: WalkConfig, noise_std=None):
     ramp = cfg.STD_KNOT0 + (1 - cfg.STD_KNOT0) * np.minimum(np.arange(cfg.N_KNOT), 2) / 2   # knot 0 STD_KNOT0, 1 from knot 2
     base_std = jnp.asarray(cfg.U_STD, jnp.float32) if noise_std is None else noise_std
     std = jnp.asarray(ramp[:, None], jnp.float32) * base_std * scale
-    knots = U + eps * std
+    noise = eps * std
+    if cfg.LIFT_NOISE:                                   # hipy follows the knee's noise, so a wheel moves up / down under the hip
+        hipy, knee = LEG[1::3], LEG[2::3]
+        noise = noise.at[..., hipy].add(-0.5 * cfg.LIFT_NOISE * noise[..., knee])
+    knots = U + noise
     if cfg.TIE_WHEELS:                                   # hl copies fl, hr copies fr (rolling's left / right)
         knots = knots.at[..., 11].set(knots[..., 3]).at[..., 15].set(knots[..., 7])
     knots = jnp.clip(knots, lo, hi)

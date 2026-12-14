@@ -124,6 +124,7 @@ class WalkConfig(MPPIConfig):
     ANNEAL_DECAY: float = 0.5  # noise scale x this per pass
     STD_KNOT0: float = 1.0     # noise on knot 0 (the action sent next) as a fraction of U_STD, ramping linearly to 1 at
                                # knot 2: < 1 cuts the tick-to-tick jitter of what is sent and keeps exploring later knots
+    LIFT_NOISE: float = 0.0    # adds -0.5 x this x the knee noise to the hipy noise: 1 moves the wheel straight up / down, 0 = separate
 
     TIE_WHEELS: bool = False   # hl copies fl and hr copies fr (the rolling regression)
     LEG_MARGIN: float = 0.1    # leg targets stay this far inside the joint ranges [rad]
@@ -300,17 +301,22 @@ class HybridConfig(WalkConfig):
 class RollStepConfig(HybridConfig):
     """Rolls straight and steps on turns. The wheels start from the commanded forward speed / wheel radius and MPPI
     corrects them; the steps come from the costs alone (no swing template)."""
+    # Noise: hipy and knee together (LIFT_NOISE) and 60% of the hybrid's hipx and knee. The wheels reach 3 cm past the hips in
+    # turns instead of 11, and the steps still lift with this little noise; without LIFT_NOISE they stop.
+    LIFT_NOISE: float = 1.0
+    U_STD: tuple = (0.285, 0.22, 1.14, 0.0) * 4
     LAMBDA: float = 0.5          # single-seed idle/roll/pivot check: lower body and target jitter
-    STEP_LAMBDA: float = 0.3     # temperature at full stepping, blended from LAMBDA: without the swing template, 0.5 averages
-                                 # the lift away (0.3 cm) and 0.2 rocks more
+    STEP_LAMBDA: float = 0.5     # temperature at full stepping, blended from LAMBDA
     GAIT_W_FULL: float = 0.2     # fully stepping at this absolute yaw command [rad/s]; without the template a partial blend
                                  # doesn't lift the wheels, so the robot doesn't turn
     SWING_TEMPLATE: float = 0.0  # off: the swing comes from the noise and the costs
-    GAIT_FREQ: float = 2.0       # [Hz]; vs 1.7 at the same apex: wheels lift 4.6 cm, not 6, and bounce less in turns; same rocking
-    SWING_APEX: float = 0.08     # [m] asked for; the plan averages many samples, so they lift less. Asking for 0.06 or less
-                                 # stops the stepping: use GAIT_FREQ for smaller steps
+    GAIT_FREQ: float = 2.0       # [Hz]; 2.3 bounces less but turns too slowly in some fast arcs, 2.6 hardly lifts
+    SWING_APEX: float = 0.06     # [m] asked for; the wheels lift about 3.7 cm
+    W_FOOT_Z: float = 300.0      # makes up for the lower SWING_APEX
+    W_FOOT_XY: float = 12.0      # vs 2.6: less fore-aft foot swing, half the tilt strafing; 20 and up strafes slower
+    W_WZ: float = 0.25           # some yaw twist allowed, for less rocking; 0.8 stops the stepping
     STD_KNOT0: float = 0.15      # vs 0.3: leg targets change less from tick to tick, rolling and stepping
-    W_TILT: float = 15.0         # vs 8, stepping: tilt -25%, same turn rate and lift
+    W_TILT: float = 30.0         # vs 15: less tilt in turns and strafing
     W_ANGRATE: float = 0.05      # stepping: rocking -20%; 0.1 turns too slowly at 0.6 m/s, 0.2 stops stepping
 
     HIP_TUCK: float = 0.08      # rolling track 45-47 cm vs 49-52 without (45 with the hips straight); 0.11 starts too narrow
