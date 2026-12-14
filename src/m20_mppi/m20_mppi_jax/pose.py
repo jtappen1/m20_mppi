@@ -45,11 +45,13 @@ def leg_offsets(model: mujoco.MjModel, wheel_body, cfg: WalkConfig, dz: float) -
     return out
 
 
-def pose_actions(offsets, cfg: WalkConfig) -> np.ndarray:
-    """A pose's (hipy, knee) offsets (4, 2) [rad] as the 16 actions [action units]; 0 on hipx and wheels."""
+def pose_actions(offsets, cfg: WalkConfig, hip_tuck: float = 0.0) -> np.ndarray:
+    """A pose's (hipy, knee) offsets (4, 2) [rad], and hipx hip_tuck [rad] inward, as the 16 actions
+    [action units]; 0 on the wheels."""
     scale = np.asarray(cfg.ACTION_SCALE)
     a = np.zeros(16)
     for leg in range(4):
+        a[4 * leg] = (1 if leg % 2 == 0 else -1) * hip_tuck / scale[4 * leg]   # inward is + on the left, - on the right
         for j, joint in enumerate((1, 2)):            # hipy, knee
             a[4 * leg + joint] = offsets[leg, j] / scale[4 * leg + joint]
     return a

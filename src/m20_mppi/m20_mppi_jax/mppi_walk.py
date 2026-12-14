@@ -260,7 +260,7 @@ class HybridController(WalkController):
         self.blend = 0.0                                                      # gait weight from the command
         self.z_stance = stance_height(model.model, model.wheel_body)          # wheel-centre height on the ground [m]
         crouch = leg_offsets(model.model, model.wheel_body, cfg, cfg.CROUCH)                       # (4, 2) [rad]
-        self.pose = pose_actions(crouch, cfg)                                                     # (16,) [action]
+        self.pose = pose_actions(crouch, cfg, cfg.HIP_TUCK)                                       # (16,) [action]
         # Swing apex from the crouch (4, 2) [rad]: the wheel SWING_APEX higher, same x under the hip
         self.swing_offsets = leg_offsets(model.model, model.wheel_body, cfg, cfg.CROUCH + cfg.SWING_APEX) - crouch
         # Footprint (4, 2) [m] and base height [m] the pose settles to under load, in the rollout model
@@ -317,7 +317,8 @@ class RollStepController(HybridController):
 
     def _cost_fn(self):
         original = super()._cost_fn()
-        target = jnp.asarray(self.cfg.STAND_Q) + jnp.asarray(self.cfg.ACTION_SCALE)[LEG] * jnp.asarray(self.pose)[LEG]
+        pose = jnp.asarray(self.pose).at[jnp.arange(0, 16, 4)].set(0.0)    # hipx 0: the tuck is there to sag back to it
+        target = jnp.asarray(self.cfg.STAND_Q) + jnp.asarray(self.cfg.ACTION_SCALE)[LEG] * pose[LEG]
         def cost(X, P, V, ref, cmd, u_prev, extra):
             terms = original(X, P, V, ref, cmd, u_prev, extra[:2])
             error = jnp.maximum(jnp.abs(qpos_of(X)[..., 7 + LEG] - target) - 0.05, 0)
@@ -331,6 +332,8 @@ class RollStepController(HybridController):
             self.U[:, WHEEL] = 0.0
             self.previous_command = cmd
         dt = self.cfg.DT if self.t_last is None else max(0., t - self.t_last)
+        # Fade the leg corrections unless stepping: those left over from the steps would hold the legs splayed
+        self.U[:, LEG] *= np.exp(-(1 - self._gait_blend(cmd)) * dt / self.cfg.ROLL_LEG_FADE)
         desired_idle = float(max(abs(cmd.v), abs(cmd.w), abs(cmd.vy)) < 1e-6)
         self.idle = min(1., self.idle + dt / 0.5) if desired_idle else 0.
         speed = 0.0 if self.freeze_wheels else -cmd.v / self.z_stance      # every wheel [rad/s], forward is negative

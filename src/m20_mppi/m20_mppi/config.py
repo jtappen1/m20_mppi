@@ -247,6 +247,7 @@ class HybridConfig(WalkConfig):
     CROUCH: float = 0.08         # [m] nominal pose: the base this far below the stand with each wheel under its hip
                                  # (pose.leg_offsets, IK); 0 = the stand. Crouch vs stand: turn and arc roll / pitch rate
                                  # -25-30%, bounce -25%, same tracking (crouch_vs_stand)
+    HIP_TUCK: float = 0.0        # [rad] hipx targets this far inward in the nominal pose, against the outward sag under load
     LAMBDA: float = 0.3          # on costs / their std across the samples. Walking sweep (walk_temperature): 0.1 ESS 30,
                                  # shakes (roll / pitch rate 0.56-0.72, tilt 16 deg); 0.2 about as 0.3, rougher in the arc;
                                  # 0.3 ESS 550, 0.25 m/s, turn 122 deg, tilt 5-7 deg; 0.5 ESS 1000, smoother turns but
@@ -310,8 +311,11 @@ class RollStepConfig(HybridConfig):
     W_TILT: float = 15.0         # vs 8, stepping: tilt -25%, same turn rate and lift
     W_ANGRATE: float = 0.05      # stepping: rocking -20%; 0.1 turns too slowly at 0.6 m/s, 0.2 stops stepping
 
+    HIP_TUCK: float = 0.08      # rolling track 45-47 cm vs 49-52 without (45 with the hips straight); 0.11 starts too narrow
+                                # (42 cm). The robot's handover allows 0.1 (sdk_deploy mppi_safety.hpp arm_tolerance)
     ROLL_POSTURE: float = 5.0   # crouch attraction while rolling, at every speed; fades to zero at full stepping
     ROLL_NOISE: float = 0.5     # leg exploration fraction while rolling; rises to 1 (U_STD) at full stepping
+    ROLL_LEG_FADE: float = 0.5  # [s] time constant fading the leg corrections to the pose while rolling or idle
     IDLE_POSTURE: float = 5.0   # predicted joint-angle error outside a 0.05 rad tolerance
     IDLE_NOISE: float = 0.25    # leg exploration fraction at rest
     WHEEL_STD: float = 0.2     # moving wheel correction noise [action], 1 rad/s at wheel scale 5
