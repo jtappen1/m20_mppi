@@ -306,8 +306,10 @@ class RollStepConfig(HybridConfig):
     GAIT_W_FULL: float = 0.2     # fully stepping at this absolute yaw command [rad/s]; without the template a partial blend
                                  # doesn't lift the wheels, so the robot doesn't turn
     SWING_TEMPLATE: float = 0.0  # off: the swing comes from the noise and the costs
-    GAIT_FREQ: float = 1.7       # [Hz]; vs 2.0 at the same apex: more lift and less rocking
-    SWING_APEX: float = 0.08     # [m] asked for; the plan averages many samples, so with 0.07 at 2 Hz some steps lifted < 1 cm
+    GAIT_FREQ: float = 2.0       # [Hz]; vs 1.7 at the same apex: wheels lift 4.6 cm, not 6, and bounce less in turns; same rocking
+    SWING_APEX: float = 0.08     # [m] asked for; the plan averages many samples, so they lift less. Asking for 0.06 or less
+                                 # stops the stepping: use GAIT_FREQ for smaller steps
+    STD_KNOT0: float = 0.15      # vs 0.3: leg targets change less from tick to tick, rolling and stepping
     W_TILT: float = 15.0         # vs 8, stepping: tilt -25%, same turn rate and lift
     W_ANGRATE: float = 0.05      # stepping: rocking -20%; 0.1 turns too slowly at 0.6 m/s, 0.2 stops stepping
 
