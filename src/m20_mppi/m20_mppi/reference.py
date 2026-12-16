@@ -9,24 +9,25 @@ from m20_mppi.config import MPPIConfig
 class Command(NamedTuple):
     v: float = 0.0   # forward speed [m/s], positive = forward
     w: float = 0.0   # yaw rate [rad/s], positive = turn left
+    vy: float = 0.0  # sideways speed [m/s], positive = left (walking only; rolling can't)
 
 
 def arc(pose, cmd: Command, t) -> np.ndarray:
     """Poses (x, y, yaw) reached from pose by driving cmd for each time in t.
 
-    Constant speed and turn rate trace a circular arc (a straight line if w = 0).
-    Returns shape (len(t), 3), or (3,) for a scalar t.
+    Constant body velocity (v forward, vy sideways) and turn rate trace a circular arc
+    (a straight line if w = 0). Returns shape (len(t), 3), or (3,) for a scalar t.
     """
     x, y, yaw = pose
     t = np.asarray(t, dtype=float)
     yaw_t = yaw + cmd.w * t
     if abs(cmd.w) < 1e-6:
-        x_t = x + cmd.v * t * np.cos(yaw)
-        y_t = y + cmd.v * t * np.sin(yaw)
+        x_t = x + t * (cmd.v * np.cos(yaw) - cmd.vy * np.sin(yaw))
+        y_t = y + t * (cmd.v * np.sin(yaw) + cmd.vy * np.cos(yaw))
     else:
-        r = cmd.v / cmd.w                       # turning radius
-        x_t = x + r * (np.sin(yaw_t) - np.sin(yaw))
-        y_t = y - r * (np.cos(yaw_t) - np.cos(yaw))
+        ds, dc = np.sin(yaw_t) - np.sin(yaw), np.cos(yaw_t) - np.cos(yaw)
+        x_t = x + (cmd.v * ds + cmd.vy * dc) / cmd.w
+        y_t = y + (-cmd.v * dc + cmd.vy * ds) / cmd.w
     return np.stack([x_t, y_t, yaw_t], axis=-1)
 
 
@@ -70,4 +71,4 @@ class Reference:
     def _direction_changed(self, cmd: Command, deadband: float = 1e-3) -> bool:
         def sign(a):
             return 0 if abs(a) < deadband else np.sign(a)
-        return (sign(cmd.v) != sign(self.cmd.v)) or (sign(cmd.w) != sign(self.cmd.w))
+        return any(sign(a) != sign(b) for a, b in zip(cmd, self.cmd))   # v, w and vy

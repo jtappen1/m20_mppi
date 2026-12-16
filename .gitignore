@@ -11,3 +11,6 @@ __pycache__/
 
 # Vendor Android gamepad app (not needed to build)
 src/M20_sdk_deploy/third_party/gamepad/controlapp.apk
+
+# Local experiment scripts
+/tools/
