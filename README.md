@@ -1,52 +1,73 @@
-# M20 flat-ground stand-up
+# m20_mppi
 
-[Watch the validated stand-up](validation/flat-standup.mp4) · [Measurements](validation/standup.json) · [SDK state transitions](validation/controller.log)
+MPPI whole-body control for the M20 wheel-legged robot. The main controller, **roll-step**, rolls straight and steps on turns. Planning runs on the GPU with MuJoCo MJX: 2048 samples over a 0.4 s horizon in about 15 ms.
 
-This workspace contains the M20 controller and its ROS 2 message package copied from the local `sdk_deploy` working tree. The standing baseline is the existing SDK `StandUpState`, which holds the final stance after the rise. In simulation, Xbox **LB** sends the SDK's **L1** stand command, and **RB** sends **R1** to lie down.
+## Layout
 
-## Replay the validation
+| Path | What it holds |
+| --- | --- |
+| `src/m20_mppi/m20_mppi/` | Configs (`config.py`), the CPU rolling controller, and the reference path |
+| `src/m20_mppi/m20_mppi_jax/` | GPU controllers: rollouts, costs, gait clock, spline knots, and the crouched pose |
+| `src/m20_mppi/scripts/` | The offline harness and the check scripts |
+| `src/M20_sdk_deploy/` | The robot SDK controller, the MuJoCo sims, and the MJCF models |
+| `src/drdds/` | The SDK's ROS 2 messages |
+| `docs/` | Design notes |
 
-On this machine, build and run from a shell with system Python and ROS 2 Humble.
+## Controllers
+
+Choose one with `--controller`. Each has its own config class in `config.py`.
+
+| Controller | Config | What it does |
+| --- | --- | --- |
+| `roll` | `RollConfig` | Wheels only (2 controls). Runs on the CPU or the GPU. |
+| `walk` | `WalkConfig` | All 16 joints, planned as spline knots |
+| `gait` | `GaitConfig` | `walk` with a trot clock |
+| `hybrid` | `HybridConfig` | Rolls, and steps when stepping pays off |
+| `roll_step` | `RollStepConfig` | Rolls straight and steps on turns, in a 0.08 m crouch |
+
+## Setup
+
+The GPU controllers need the Python 3.11 venv at `.venv`, with JAX (CUDA 12), `mujoco`, `mujoco-mjx`, `warp-lang`, NumPy and Matplotlib.
+
+To build the SDK, use system Python and ROS 2 Humble:
 
 ```bash
-cd /home/john/m20_mppi
 source /opt/ros/humble/setup.bash
 colcon build --packages-up-to m20_sdk_deploy --cmake-args -DBUILD_PLATFORM=x86
 source install/setup.bash
-python3 tools/validate_stand.py
 ```
 
-The validation uses the flat MuJoCo scene, localhost ROS domain 93, and the SDK gamepad port 30000. It sends gamepad packets through the copied Xbox teleop implementation. Starting from SDK idle, it stands the robot once, sends R1, and waits for the robot to settle in the SDK's lie-down state. The video starts there and captures L1, the rise, and the standing hold. Video frames are rendered from simulator poses sampled at 25 Hz. State labels come from the running controller. Rerunning the command replaces the files in `validation/`.
+## Offline harness
 
-For a hands-on run with a connected Xbox controller, the copied launcher supports flat ground:
+The harness runs MPPI against a plain MuJoCo plant, with no ROS involved. The plant steps at 1 ms and adds the wheel inertia and a 10 ms command delay.
 
 ```bash
-src/M20_sdk_deploy/scripts/sim_teleop.sh --flat
+export PYTHONPATH=src/m20_mppi
+PY=".venv/bin/python src/m20_mppi/scripts/offline_harness.py --backend jax"
+$PY --controller roll_step --script walk        # walk, stop, turn, arc, backward, sidestep
+$PY --controller roll_step --video              # also render an MP4
+$PY --controller roll_step --set W_TILT=40      # override a config field
 ```
 
-## Hold the standing legs and roll forward
+`--script` takes `drive`, `inplace` or `walk`. Plots, a summary and the optional video go to `log/offline_harness/<date>/<controller>_<script>/`.
 
-Run the hands-free MuJoCo test from a shell with the workspace sourced:
+## Checks
+
+With `PYTHONPATH` set as above:
 
 ```bash
-cd /home/john/m20_mppi
-source /opt/ros/humble/setup.bash
-source install/setup.bash
-python3 tools/validate_roll.py
+.venv/bin/python src/m20_mppi/scripts/check_jax.py    # GPU controller matches the CPU one
+.venv/bin/python src/m20_mppi/scripts/check_walk.py   # spline knots and the walking rollouts
+.venv/bin/python src/m20_mppi/scripts/check_gait.py   # gait clock and the stepping cost
 ```
 
-[Watch the rolling test](validation/flat-roll.mp4) · [Measured body motion](validation/roll.json)
+## SDK baseline
 
-The test sends the LB/L1 stand command. After the rise settles, it requests a common wheel speed of 1.5 rad/s for three seconds, then stops sending requests. The x86 controller's optional `sim_stand_roll` parameter enables this input. In the standing state, it changes only the four wheel velocity targets. The speed ramps at 2 rad/s², and after 250 ms without a fresh request it ramps back to zero. Positive input means forward. The MJCF wheel joint axes point along body −Y, so the controller converts the input to negative joint velocity. The test checks the actual leg commands, base displacement, pitch, and stopping speed.
-
-For a live test with an Xbox controller, start the simulation with
-`src/M20_sdk_deploy/scripts/sim_teleop.sh --flat --stand-roll`.
-Press **LB**, wait for the rise to finish, then run this in a second sourced terminal:
+These tests run the SDK controller without MPPI, using system Python with the workspace sourced:
 
 ```bash
-export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=93
-ros2 topic pub -r 20 /rl_deploy/stand_roll_speed std_msgs/msg/Float32 '{data: 1.5}'
+python3 tools/validate_stand.py   # stand up (LB/L1), lie down (RB/R1)
+python3 tools/validate_roll.py    # stand, then roll at 1.5 rad/s
 ```
 
-Press **Ctrl+C** in the publisher terminal to ramp to a stop. The input range is 0 to 2 rad/s. Keep the controller in the standing state throughout this test.
-# m20_mppi
+The results go to `validation/` ([stand-up video](validation/flat-standup.mp4), [roll video](validation/flat-roll.mp4)). To drive the sim with an Xbox controller, run `src/M20_sdk_deploy/scripts/sim_teleop.sh --flat`.
